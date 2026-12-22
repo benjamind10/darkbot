@@ -47,6 +47,32 @@ create table boardgames
 alter table boardgames
     owner to postgres;
 
+-- One row of BGG facts per game; NULL means BGG does not know the value.
+-- weight is BGG's average complexity, 1 to 5. bestplayers is a count, or '4+' for more than 4.
+create table bgg_games
+(
+    bggid         integer       primary key,
+    name          varchar(1000) not null,
+    yearpublished integer,
+    minage        integer,
+    minplayers    integer,
+    maxplayers    integer,
+    minplaytime   integer,
+    maxplaytime   integer,
+    weight        double precision,
+    bestplayers   varchar(10),
+    usersrated    integer,
+    avgrating     double precision,
+    categories    text[]        not null,
+    mechanics     text[]        not null,
+    image         text,
+    thumbnail     text,
+    fetchedat     timestamp     not null default CURRENT_TIMESTAMP
+);
+
+alter table bgg_games
+    owner to postgres;
+
 create view boardgames_stats (boardgamename, username, avgrating, minplayers, maxplayers, minplaytime, numplays) as
 SELECT DISTINCT ON (bg.name) bg.name AS boardgamename,
                              u.name  AS username,

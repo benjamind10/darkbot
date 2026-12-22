@@ -56,7 +56,7 @@ Reusable bot, DB pool, Redis, and aiohttp/aioresponses fixtures live in `tests/c
 | Events | `Events.py` | Guild event creation, RSVP tracking |
 | Information | `Information.py` | Bot stats, ping, uptime, help, whois |
 | Utility | `Utility.py` | Crypto, weather, translation, polls, reminders |
-| BoardGames | `BoardGames.py` | BoardGameGeek search and collection, member BGG links, daily library sync, library commands (`bgowners`, `bgplayable`, `eventgames`; queries in `utils/library.py`) |
+| BoardGames | `BoardGames.py` | BoardGameGeek search and collection, member BGG links, daily library sync, library commands (`bgowners`, `bgplayable`, `eventgames`; queries in `utils/library.py`), game facts stored in `bgg_games` by the sync and shown by `bginfo` (`utils/game_facts.py`) |
 | Chatgpt | `Chatgpt.py` | OpenAI chat integration |
 | Database | `Database.py` | User management, SQL execution |
 | Mtg | `Mtg.py` | Magic: The Gathering card lookup |
@@ -81,7 +81,7 @@ See `bot/.env.example` for required environment variables, or `docs/configuratio
 
 Three SQL files must be applied to PostgreSQL:
 
-- `darkbot.sql` - Core bot tables
+- `darkbot.sql` - Core bot tables, including `boardgames` (one row per member and game) and `bgg_games` (one row of BGG facts per game)
 - `events_schema.sql` - Events and RSVPs
 - `modlog_schema.sql` - Guild config, moderation logs, message cache
 

@@ -26,14 +26,14 @@ All commands support both prefix (`!`) and slash (`/`) syntax.
 | `bgplayable <players> [minutes]` | Owned games that support `<players>`, and with `[minutes]` only those whose longest play time fits. Shows the top 25: most owned first, then best BGG rating. Expansions are left out. |
 | `eventgames <event_id>` | For a Discord scheduled event: counts the interested members (bots not counted), lists the games owned by interested linked members that support that head count with each owner (top 25, ordered like `bgplayable`, no expansions), and names interested members who have no link. Server only. |
 | `bgsearch <query>` | Search BGG and show the best match (exact title first, then most rated) plus up to four other matches. Misspelled titles fall back to the closest names. |
-| `bginfo <bgg_id>` | Show BGG details for one game. |
+| `bginfo <bgg_id>` | Show a card for one game: cover, players, play time, complexity and a link to its BGG page. Library games are answered from the stored facts; other games are looked up on BGG. |
 | `bggcollection <bgg_username>` | Show a BGG user's collection live from BGG. |
 
 ### Owner and admin commands
 
 | Command | Description |
 |---------|-------------|
-| `manualbggupdate` | Bot owner only: run the library sync now. |
+| `manualbggupdate` | Bot owner only: run the library sync now, including the game facts. The reply covers the collections; the facts result goes to the log. |
 | `adduser` | Administrators only: add a member to the users table. |
 
 `bgowners`, `bgplayable` and `eventgames` answer from the stored library only; they make no BGG
@@ -50,12 +50,13 @@ DarkBot calls three BGG XML API2 endpoints, always with the `BGG_API_TOKEN` bear
 | Endpoint | Used by | Request |
 |----------|---------|---------|
 | `https://boardgamegeek.com/xmlapi2/search` | `bgsearch` | `query=<text>&type=boardgame,boardgameexpansion` |
-| `https://boardgamegeek.com/xmlapi2/thing` | `bgsearch`, `bginfo` | `id=<bgg ids, up to 20>&stats=1` |
+| `https://boardgamegeek.com/xmlapi2/thing` | `bgsearch`, `bginfo` (games with no stored facts), daily sync | `id=<bgg ids, up to 20>&stats=1` |
 | `https://boardgamegeek.com/xmlapi2/collection` | `bglink`, `bggcollection`, daily sync | `username=<name>&stats=1&subtype=boardgame`; `bglink` and the sync repeat it with `subtype=boardgameexpansion` to tell expansions apart |
 
 When a BGG session cookie is configured, `collection` requests also send it with `showprivate=1`
-so members with private collections can be synced. `search` and `thing` results are shown to the
-member who asked and are not stored.
+so members with private collections can be synced. The daily sync stores part of each `thing`
+result (see below). What `bgsearch` and `bginfo` fetch is shown to the member who asked and is not
+stored.
 
 DarkBot does not use the `hot`, `plays`, `user`, or forum endpoints.
 
@@ -70,7 +71,15 @@ play, want to buy, wishlist, preordered), the minimum and maximum player counts,
 maximum play times, the member's logged play count as reported in the collection, the BGG rating
 (Bayesian average), and whether it is an expansion.
 
-`bgunlink` deletes the member's stored games and clears their BGG username.
+For each game in any linked member's collection, once per game (`bgg_games` table): the BGG id, the
+name, the year published, the minimum age, the minimum and maximum player counts, the minimum and
+maximum play times, the complexity (BGG's average weight, 1 to 5), the player count most voters
+called best, the number of ratings, the average rating, the categories, the mechanics, the links to
+the cover image and its thumbnail, and when DarkBot fetched them. A value BGG does not know is
+stored as empty.
+
+`bgunlink` deletes the member's stored games and clears their BGG username. Rows in `bgg_games` say
+nothing about members and stay.
 
 This data stays in DarkBot's database and is used only by the BoardGames cog and the Database cog's
 library listings (`listboardgames`, `bgcount`). No BGG data is sent
@@ -85,6 +94,12 @@ BGG refuses as private is marked private and skipped by later syncs until the me
 `bglink` again. If BGG rejects
 the bot's own token, the sync stops without changing any member. `manualbggupdate` runs the same
 sync on demand.
+
+After the collections, the sync fetches facts from `thing` for library games that have none, then
+for games whose facts are older than 30 days, oldest first. It asks for 20 games per request and
+waits 5 seconds before each. A failed request is tried up to 3 times; a third failure or a rejected
+token ends the pass, and the next sync continues from there. Stored facts are only ever replaced by
+a new answer, so they stay when BGG fails or leaves a game out of its reply.
 
 ## Credit
 

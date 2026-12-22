@@ -6,6 +6,8 @@ import aiohttp
 
 BASE_URL = "https://boardgamegeek.com/xmlapi/"
 API2_BASE_URL = "https://boardgamegeek.com/xmlapi2/"
+GAME_PAGE_URL = "https://boardgamegeek.com/boardgame/"
+MAX_GAME_ID = 2_147_483_647  # the largest value a PostgreSQL integer holds
 BGG_CREDIT_FOOTER = "Data from BoardGameGeek"
 QUEUED_ATTEMPTS = 7
 # The library sync makes two requests per member; faster than this, BGG answers 429 partway through.
@@ -199,47 +201,99 @@ def parse_bgg_things(xml_data: str) -> dict[str, dict[str, object]]:
     return {item.attrib.get("id", "N/A"): _parse_thing_item(item) for item in root.findall("item")}
 
 
-def _parse_thing_item(item: ET.Element) -> dict[str, object]:
-    name = next(
-        (name_el.attrib.get("value") for name_el in item.findall("name") if name_el.attrib.get("type") == "primary"),
-        None,
-    )
-    if not name:
-        name = item.find("name").attrib.get("value", "Unknown") if item.find("name") is not None else "Unknown"
+def build_game_details(
+    *,
+    bggid,
+    name: str,
+    yearpublished: int | None,
+    minage: int | None,
+    minplayers: int | None,
+    maxplayers: int | None,
+    minplaytime: int | None,
+    maxplaytime: int | None,
+    weight: float | None,
+    bestplayers: str | None,
+    usersrated: int | None,
+    avgrating: float | None,
+    categories: list[str],
+    mechanics: list[str],
+    image: str | None,
+    thumbnail: str | None,
+) -> dict[str, object]:
+    """The one shape of a game's details, whether they come from BGG or from the database."""
 
-    stats = item.find("statistics/ratings")
-    poll = item.find("poll[@name='suggested_numplayers']")
-    best_count = "N/A"
-    max_votes = -1
-    if poll is not None:
-        for results in poll.findall("results"):
-            best = results.find("result[@value='Best']")
-            if best is None:
-                continue
-            votes = safe_convert(best.attrib.get("numvotes"), 0)
-            if votes > max_votes:
-                max_votes = votes
-                best_count = results.attrib.get("numplayers", "N/A")
-
-    avg_rating = "N/A"
-    users_rated = "N/A"
-    if stats is not None:
-        average_el = stats.find("average")
-        users_rated_el = stats.find("usersrated")
-        avg_rating = average_el.attrib.get("value", "N/A") if average_el is not None else "N/A"
-        users_rated = users_rated_el.attrib.get("value", "N/A") if users_rated_el is not None else "N/A"
-        if avg_rating != "N/A":
-            avg_rating = f"{float(avg_rating):.2f}"
+    def text(value) -> str:
+        return "N/A" if value is None else str(value)
 
     return {
-        "bggid": item.attrib.get("id", "N/A"),
+        "bggid": str(bggid),
         "name": name,
-        "yearpublished": item.find("yearpublished").attrib.get("value", "N/A") if item.find("yearpublished") is not None else "N/A",
-        "minage": item.find("minage").attrib.get("value", "N/A") if item.find("minage") is not None else "N/A",
-        "users_rated": users_rated,
-        "avg_rating": avg_rating,
-        "best_count": best_count,
+        "yearpublished": text(yearpublished),
+        "minage": text(minage),
+        "users_rated": text(usersrated),
+        "avg_rating": "N/A" if avgrating is None else f"{avgrating:.2f}",
+        "best_count": text(bestplayers),
+        "minplayers": minplayers,
+        "maxplayers": maxplayers,
+        "minplaytime": minplaytime,
+        "maxplaytime": maxplaytime,
+        "weight": weight,
+        "categories": categories,
+        "mechanics": mechanics,
+        "image": image,
+        "thumbnail": thumbnail,
     }
+
+
+def _element_value(item: ET.Element, path: str) -> str | None:
+    element = item.find(path)
+    return element.attrib.get("value") if element is not None else None
+
+
+def _best_player_count(item: ET.Element) -> str | None:
+    best_count = None
+    max_votes = 0
+    for results in item.findall("poll[@name='suggested_numplayers']/results"):
+        best = results.find("result[@value='Best']")
+        votes = safe_convert(best.attrib.get("numvotes"), 0) if best is not None else 0
+        if votes > max_votes:
+            max_votes = votes
+            best_count = results.attrib.get("numplayers")
+    return best_count
+
+
+def _parse_thing_item(item: ET.Element) -> dict[str, object]:
+    def number(path: str, data_type=int):
+        """BGG sends 0 for a value it does not know."""
+        return safe_convert(_element_value(item, path), None, data_type) or None
+
+    def link_names(link_type: str) -> list[str]:
+        links = item.findall(f"link[@type='{link_type}']")
+        return [link.attrib["value"] for link in links if link.attrib.get("value")]
+
+    def url(tag: str) -> str | None:
+        return (item.findtext(tag) or "").strip() or None
+
+    return build_game_details(
+        bggid=item.attrib.get("id", "N/A"),
+        name=_element_value(item, "name[@type='primary']")
+        or _element_value(item, "name")
+        or "Unknown",
+        yearpublished=number("yearpublished"),
+        minage=number("minage"),
+        minplayers=number("minplayers"),
+        maxplayers=number("maxplayers"),
+        minplaytime=number("minplaytime"),
+        maxplaytime=number("maxplaytime"),
+        weight=number("statistics/ratings/averageweight", float),
+        bestplayers=_best_player_count(item),
+        usersrated=safe_convert(_element_value(item, "statistics/ratings/usersrated"), None),
+        avgrating=number("statistics/ratings/average", float),
+        categories=link_names("boardgamecategory"),
+        mechanics=link_names("boardgamemechanic"),
+        image=url("image"),
+        thumbnail=url("thumbnail"),
+    )
 
 
 async def fetch_bgg_thing(
@@ -251,12 +305,16 @@ async def fetch_bgg_thing(
     url = f"{API2_BASE_URL}thing"
     params = {"id": game_id, "stats": 1}
 
-    async with session.get(
-        url, headers=build_bgg_lookup_headers(None, api_token), params=params
-    ) as response:
-        status = response.status
-        if status == 200:
-            return parse_bgg_thing(await response.text()), 200
+    try:
+        async with session.get(
+            url, headers=build_bgg_lookup_headers(None, api_token), params=params
+        ) as response:
+            status = response.status
+            if status == 200:
+                return parse_bgg_thing(await response.text()), 200
+    except (aiohttp.ClientError, TimeoutError) as e:
+        logger.warning("BGG thing lookup for %s failed: %r", game_id, e)
+        return None, None
 
     logger.warning("BGG thing lookup for %s returned %s", game_id, status)
     return None, status

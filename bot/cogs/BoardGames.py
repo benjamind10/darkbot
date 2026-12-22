@@ -13,6 +13,7 @@ from discord.ext import commands, tasks
 from utils import boardgames as bg_utils
 from utils.bgg_search import find_bgg_games
 from utils.discord_context import defer_if_interaction, send_for_context
+from utils.game_facts import refresh_game_facts, stored_game_facts
 from utils.library import find_event_games, find_owners, find_playable, linked_members
 
 
@@ -45,15 +46,9 @@ class BoardGames(commands.Cog):
     async def daily_library_sync(self):
         try:
             async with self._sync_lock:
-                summary = await bg_utils.process_bgg_users(
-                    self.bot.db_pool,
-                    self.bot.http_session,
-                    self.bot.logger,
-                    cookie_value=self.bot.config.services.bgg_cookie,
-                    api_token=self._bgg_api_token(),
-                    write_lock=self._library_write_lock,
-                )
-            self.bot.logger.info("Daily BGG library sync completed: %s", summary)
+                summary = await self._run_library_sync()
+                self.bot.logger.info("Daily BGG library sync completed: %s", summary)
+                await self._refresh_facts()
         except bg_utils.BGGAuthError as e:
             self.bot.logger.error("Daily BGG library sync aborted, no users were changed: %s", e)
         except Exception as e:
@@ -62,6 +57,27 @@ class BoardGames(commands.Cog):
     @daily_library_sync.before_loop
     async def _before_daily_library_sync(self):
         await self.bot.wait_until_ready()
+
+    async def _run_library_sync(self) -> dict[str, int]:
+        """Sync every member's collection. The caller holds ``_sync_lock``."""
+        return await bg_utils.process_bgg_users(
+            self.bot.db_pool,
+            self.bot.http_session,
+            self.bot.logger,
+            cookie_value=self.bot.config.services.bgg_cookie,
+            api_token=self._bgg_api_token(),
+            write_lock=self._library_write_lock,
+        )
+
+    async def _refresh_facts(self) -> None:
+        """Update the stored game facts. The caller holds ``_sync_lock``."""
+        try:
+            result = await refresh_game_facts(
+                self.bot.db_pool, self.bot.http_session, self.bot.logger, self._bgg_api_token()
+            )
+            self.bot.logger.info("BGG game facts refreshed: %s", result)
+        except Exception as e:
+            self.bot.logger.exception("BGG game facts refresh failed: %s", e)
 
     def _bgg_api_token(self):
         return getattr(self.bot.config.services, "bgg_api_token", None)
@@ -73,19 +89,35 @@ class BoardGames(commands.Cog):
         self.bot.logger.warning("BGG command %s refused: BGG_API_TOKEN not configured", ctx.command)
         return False
 
+    @staticmethod
+    def _range(low: int | None, high: int | None) -> str | None:
+        known = [str(value) for value in (low, high) if value is not None]
+        return "-".join(dict.fromkeys(known)) or None
+
     def _build_bgg_info_embed(self, game):
+        facts = (
+            ("ID", game["bggid"], ""),
+            ("Published", game["yearpublished"], ""),
+            ("Recommended Age", game["minage"], "+"),
+            ("Players", self._range(game["minplayers"], game["maxplayers"]), ""),
+            ("Best Player Count", game["best_count"], ""),
+            ("Play Time", self._range(game["minplaytime"], game["maxplaytime"]), " min"),
+            ("Complexity", f"{game['weight']:.2f}" if game["weight"] else None, " / 5"),
+            ("Users Rated", game["users_rated"], ""),
+            ("Average Rating", game["avg_rating"], ""),
+        )
         embed = discord.Embed(
             color=self.bot.embed_color,
             title=f"**{game['name']}**",
-            description=(
-                f"**ID:** {game['bggid']}\n"
-                f"**Published:** {game['yearpublished']}\n"
-                f"**Recommended Age:** {game['minage']}+\n"
-                f"**Best Player Count:** {game['best_count']}\n"
-                f"**Users Rated:** {game['users_rated']}\n"
-                f"**Average Rating:** {game['avg_rating']}"
+            url=f"{bg_utils.GAME_PAGE_URL}{game['bggid']}",
+            description="\n".join(
+                f"**{label}:** {value}{unit}"
+                for label, value, unit in facts
+                if value not in (None, "N/A")
             ),
         )
+        if game["image"]:
+            embed.set_image(url=game["image"])
         embed.set_footer(text=bg_utils.BGG_CREDIT_FOOTER)
         return embed
 
@@ -122,7 +154,7 @@ class BoardGames(commands.Cog):
             self.bot.logger.error("BGG info fetch failed for %s with no status", game_id)
             return
 
-        await send_for_context(ctx, f"Failed to retrieve game info from BGG.")
+        await send_for_context(ctx, "Failed to retrieve game info from BGG.")
         self.bot.logger.error("BGG info fetch failed for %s, status: %s", game_id, status)
 
     # Library lists are capped at 25 games, so give them room to fit one message (Discord allows 4096).
@@ -236,7 +268,7 @@ class BoardGames(commands.Cog):
     )
     async def boardgame_info(self, ctx, game_id: str):
         """
-        Fetches detailed info from BGG by a game's object ID.
+        Shows a game's details by its BGG object ID, from stored facts when there are any.
 
         Args:
             ctx (commands.Context): The command context.
@@ -246,6 +278,28 @@ class BoardGames(commands.Cog):
             await defer_if_interaction(ctx)
 
         if not await self._ensure_bgg_token(ctx):
+            return
+
+        game_id = game_id.strip()
+        if not (game_id.isascii() and game_id.isdigit()):
+            await send_for_context(
+                ctx,
+                "Please give the game's numeric BGG ID, for example 13. "
+                "Use bgsearch to find a game by name.",
+            )
+            return
+        if len(game_id) > len(str(bg_utils.MAX_GAME_ID)) or int(game_id) > bg_utils.MAX_GAME_ID:
+            await send_for_context(ctx, "Game not found.")
+            return
+        game_id = str(int(game_id))
+
+        try:
+            stored = (await stored_game_facts(self.bot.db_pool, [int(game_id)])).get(game_id)
+        except Exception as e:
+            self.bot.logger.exception(f"Error reading stored facts for {game_id}: {e}")
+            stored = None
+        if stored is not None:
+            await send_for_context(ctx, embed=self._build_bgg_info_embed(stored))
             return
 
         self.bot.logger.info(f"Fetching BGG info for ID: {game_id}")
@@ -666,20 +720,14 @@ class BoardGames(commands.Cog):
                 await send_for_context(
                     ctx, "Starting manual update of BGG collections. Please wait..."
                 )
-                summary = await bg_utils.process_bgg_users(
-                    self.bot.db_pool,
-                    self.bot.http_session,
-                    self.bot.logger,
-                    cookie_value=self.bot.config.services.bgg_cookie,
-                    api_token=self._bgg_api_token(),
-                    write_lock=self._library_write_lock,
+                summary = await self._run_library_sync()
+                await send_for_context(
+                    ctx,
+                    "BGG collections updated: {synced}/{users} synced, {marked_private} marked private, "
+                    "{failed} failed.".format(**summary),
                 )
-            await send_for_context(
-                ctx,
-                "BGG collections updated: {synced}/{users} synced, {marked_private} marked private, "
-                "{failed} failed.".format(**summary),
-            )
-            self.bot.logger.info("Manual BGG update completed: %s", summary)
+                self.bot.logger.info("Manual BGG update completed: %s", summary)
+                await self._refresh_facts()
         except bg_utils.BGGAuthError as e:
             await send_for_context(ctx, f"BGG update aborted, no users were changed: {e}")
             self.bot.logger.error("Manual BGG update aborted: %s", e)
