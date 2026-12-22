@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from utils.boardgames import (
+    SYNC_BACKOFF,
+    SYNC_REQUEST_DELAY,
     BGGAuthError,
     flag_expansions,
     process_bgg_users,
@@ -345,3 +347,21 @@ async def test_sync_still_stores_games_when_the_expansion_lookup_fails(
     assert summary["synced"] == 1
     assert [c.args[2]["isexpansion"] for c in spies.upsert.await_args_list] == [None, None]
     spies.prune.assert_awaited_once_with(mock_db_pool, LOG, 1, [1, 2])
+
+
+@pytest.mark.asyncio
+async def test_sync_spaces_every_request_and_waits_longer_on_rate_limits(
+    mock_db_pool, spies, monkeypatch
+):
+    """Two members mean four BGG requests, so three gaps between them."""
+    _users(mock_db_pool, (1, "UserA"), (2, "UserB"))
+    fetch = AsyncMock(return_value=(_items(1), 200))
+    sleep = AsyncMock()
+    monkeypatch.setattr("utils.boardgames.fetch_bgg_collection", fetch)
+    monkeypatch.setattr("utils.boardgames.asyncio.sleep", sleep)
+
+    await process_bgg_users(mock_db_pool, MagicMock(), LOG, api_token=TOKEN)
+
+    assert fetch.await_count == 4
+    assert [c.args[0] for c in sleep.await_args_list] == [SYNC_REQUEST_DELAY] * 3
+    assert all(c.kwargs["backoff"] == SYNC_BACKOFF for c in fetch.await_args_list)

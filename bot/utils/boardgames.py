@@ -8,6 +8,9 @@ BASE_URL = "https://boardgamegeek.com/xmlapi/"
 API2_BASE_URL = "https://boardgamegeek.com/xmlapi2/"
 BGG_CREDIT_FOOTER = "Data from BoardGameGeek"
 QUEUED_ATTEMPTS = 7
+# The library sync makes two requests per member; faster than this, BGG answers 429 partway through.
+SYNC_REQUEST_DELAY = 5.0
+SYNC_BACKOFF = 4.0  # waits 4, 16, 64 s
 MAX_THING_IDS = 20  # BGG rejects a thing request for more ids
 BGG_USER_AGENT = "DarkBot (https://github.com/benjamind10/darkbot)"
 BGG_API_HEADERS = {
@@ -493,6 +496,7 @@ async def flag_expansions(
     games: list[dict],
     cookie_value: str | None = None,
     api_token: str | None = None,
+    backoff: float = 2.0,
 ) -> None:
     """Set ``isexpansion`` on each game; left None (unknown) when BGG doesn't answer.
 
@@ -504,6 +508,7 @@ async def flag_expansions(
         logger,
         session,
         cookie_value=cookie_value,
+        backoff=backoff,
         api_token=api_token,
         queued_attempts=QUEUED_ATTEMPTS,
         subtype="boardgameexpansion",
@@ -735,7 +740,7 @@ async def process_bgg_users(
     logger,
     cookie_value: str | None = None,
     api_token: str | None = None,
-    request_delay: float = 1.0,
+    request_delay: float = SYNC_REQUEST_DELAY,
 ) -> dict[str, int]:
     """Sync every non-private user's BGG collection into the database.
 
@@ -769,6 +774,7 @@ async def process_bgg_users(
                 cookie_value=cookie_value,
                 api_token=api_token,
                 queued_attempts=QUEUED_ATTEMPTS,
+                backoff=SYNC_BACKOFF,
             )
 
             if status in (401, 403):
@@ -793,7 +799,13 @@ async def process_bgg_users(
             if request_delay > 0:
                 await asyncio.sleep(request_delay)
             await flag_expansions(
-                session, logger, bgguser, games, cookie_value=cookie_value, api_token=api_token
+                session,
+                logger,
+                bgguser,
+                games,
+                cookie_value=cookie_value,
+                api_token=api_token,
+                backoff=SYNC_BACKOFF,
             )
             await store_collection(db_pool, logger, user_id, games)
             summary["synced"] += 1
