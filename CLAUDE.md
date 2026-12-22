@@ -56,7 +56,7 @@ Reusable bot, DB pool, Redis, and aiohttp/aioresponses fixtures live in `tests/c
 | Events | `Events.py` | Guild event creation, RSVP tracking |
 | Information | `Information.py` | Bot stats, ping, uptime, help, whois |
 | Utility | `Utility.py` | Crypto, weather, translation, polls, reminders |
-| BoardGames | `BoardGames.py` | BoardGameGeek search and collection |
+| BoardGames | `BoardGames.py` | BoardGameGeek search and collection, member BGG links, daily library sync, library commands (`bgowners`, `bgplayable`, `eventgames`; queries in `utils/library.py`) |
 | Chatgpt | `Chatgpt.py` | OpenAI chat integration |
 | Database | `Database.py` | User management, SQL execution |
 | Mtg | `Mtg.py` | Magic: The Gathering card lookup |
@@ -118,4 +118,5 @@ See `docs/` for detailed guides:
 - `docs/music.md` - Music system and Lavalink setup
 - `docs/modlog.md` - Moderation logging system
 - `docs/events.md` - Events and RSVP system
+- `docs/boardgames.md` - Community board game library, BGG endpoints and data used
 - `docs/testing.md` - Testing guide

@@ -10,8 +10,9 @@ import datetime
 
 import discord
 from discord.ext import commands, tasks
-from utils.discord_context import defer_if_interaction, send_for_context
 from utils import boardgames as bg_utils
+from utils.discord_context import defer_if_interaction, send_for_context
+from utils.library import find_event_games, find_owners, find_playable, linked_members
 
 
 class BoardGames(commands.Cog):
@@ -433,6 +434,162 @@ class BoardGames(commands.Cog):
             await send_for_context(ctx, "You have no BGG account linked.")
             return
         await send_for_context(ctx, "Unlinked your BGG account and removed your stored games.")
+
+    LIBRARY_ERROR_MESSAGE = "Failed to read the community library. Try again later."
+
+    @staticmethod
+    def _shown_of(shown: int, total: int) -> str:
+        return f" (showing {shown} of {total})" if total > shown else ""
+
+    @staticmethod
+    def _owners_line(game) -> str:
+        return f"**{game['name']}** (ID {game['bggid']}): {', '.join(game['owners'])}"
+
+    @commands.hybrid_command(
+        name="bgowners",
+        help="Find who in the community owns a game. Example: !bgowners Catan",
+    )
+    async def bg_owners(self, ctx, *, game: str):
+        """
+        Lists the linked members who own games matching a name.
+
+        Args:
+            ctx (commands.Context): The command context.
+            game (str): Part of the game's name.
+        """
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await defer_if_interaction(ctx)
+
+        try:
+            games = await find_owners(self.bot.db_pool, game)
+        except Exception as e:
+            self.bot.logger.exception(f"Error finding owners of {game}: {e}")
+            await send_for_context(ctx, self.LIBRARY_ERROR_MESSAGE)
+            return
+
+        if not games:
+            await send_for_context(ctx, f"Nobody in the community owns a game matching '{game}'.")
+            return
+
+        title = f"Who owns '{game}'{self._shown_of(len(games), games[0]['total'])}"
+        lines = [self._owners_line(g) for g in games]
+        await self._send_paginated_embeds(ctx, lines, title, self.bot.embed_color)
+
+    @commands.hybrid_command(
+        name="bgplayable",
+        help="List community games for N players, optionally within M minutes. Example: !bgplayable 4 60",
+    )
+    async def bg_playable(self, ctx, players: int, minutes: int | None = None):
+        """
+        Lists owned games that support the player count and fit the play time.
+
+        Args:
+            ctx (commands.Context): The command context.
+            players (int): Number of players.
+            minutes (int | None): Longest play time in minutes.
+        """
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await defer_if_interaction(ctx)
+
+        if players < 1 or (minutes is not None and minutes < 1):
+            await send_for_context(ctx, "Players and minutes must be at least 1.")
+            return
+
+        try:
+            games = await find_playable(self.bot.db_pool, players, minutes)
+        except Exception as e:
+            self.bot.logger.exception(f"Error finding games for {players} players: {e}")
+            await send_for_context(ctx, self.LIBRARY_ERROR_MESSAGE)
+            return
+
+        within = f" within {minutes} minutes" if minutes is not None else ""
+        if not games:
+            message = f"No game in the community library fits {players} players{within}."
+            if minutes is not None:
+                message += " Games with no known play time are not included."
+            await send_for_context(ctx, message)
+            return
+
+        lines = []
+        unknown = games[0]["unknown_playtime"]
+        if unknown:
+            lines.append(
+                f"*{unknown} games with no known play time are not included "
+                "(play times fill in at the next daily sync).*"
+            )
+        for g in games:
+            playtime = f", {g['maxplaytime']} min" if g["maxplaytime"] is not None else ""
+            lines.append(
+                f"**{g['name']}** ({g['minplayers']}-{g['maxplayers']} players{playtime}): "
+                f"{', '.join(g['owners'])}"
+            )
+        title = (
+            f"Games for {players} players{within}{self._shown_of(len(games), games[0]['total'])}"
+        )
+        await self._send_paginated_embeds(ctx, lines, title, self.bot.embed_color)
+
+    @commands.hybrid_command(
+        name="eventgames",
+        help="List community games for an event's interested members. Example: !eventgames 12345",
+    )
+    @commands.guild_only()
+    async def event_games(self, ctx, event_id: str):
+        """
+        Lists games owned by a scheduled event's interested members that fit their head count.
+
+        Args:
+            ctx (commands.Context): The command context.
+            event_id (str): The Discord scheduled event ID.
+        """
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await defer_if_interaction(ctx)
+
+        try:
+            event = await ctx.guild.fetch_scheduled_event(int(event_id))
+        except (ValueError, discord.NotFound):
+            await send_for_context(ctx, f"❌ Event with ID `{event_id}` not found.")
+            return
+
+        try:
+            members = [user async for user in event.users(limit=None) if not user.bot]
+        except Exception as e:
+            self.bot.logger.exception(f"Error fetching interested users for {event_id}: {e}")
+            await send_for_context(ctx, "Failed to fetch the event's interested users.")
+            return
+
+        if not members:
+            await send_for_context(ctx, f"Nobody is interested in {event.name} yet.")
+            return
+
+        head_count = len(members)
+        try:
+            linked = await linked_members(self.bot.db_pool, [m.id for m in members])
+            games = []
+            if linked:
+                games = await find_event_games(
+                    self.bot.db_pool, [row["id"] for row in linked.values()], head_count
+                )
+        except Exception as e:
+            self.bot.logger.exception(f"Error finding games for event {event_id}: {e}")
+            await send_for_context(ctx, self.LIBRARY_ERROR_MESSAGE)
+            return
+
+        lines = [f"**{head_count} interested** (bots not counted)"]
+        if not linked:
+            lines.append("There are no linked members yet among them.")
+        elif not games:
+            lines.append(f"No game owned by the interested members fits {head_count} players.")
+        else:
+            lines.extend(self._owners_line(g) for g in games)
+
+        unlinked = [m.display_name for m in members if m.id not in linked]
+        if unlinked:
+            lines.append("**Interested without a BGG link** (Use /bglink to add yours):")
+            lines.extend(f"- {name}" for name in unlinked)
+
+        await self._send_paginated_embeds(
+            ctx, lines, f"Games for {event.name}", self.bot.embed_color
+        )
 
     @commands.hybrid_command(
         name="manualbggupdate", help="Trigger manual BGG update for all users (owner only)."

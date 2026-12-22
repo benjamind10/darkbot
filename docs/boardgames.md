@@ -1,0 +1,88 @@
+# Board Games and the Community Library
+
+The BoardGames cog tracks the board games our community owns. Members link their own
+BoardGameGeek (BGG) account, DarkBot stores their collection in PostgreSQL, and anyone can then
+ask who owns a game, which games fit a player count, or which games fit a Discord scheduled event.
+
+## Setup
+
+1. Register an application at https://boardgamegeek.com/applications, create a token, and set it
+   as `BGG_API_TOKEN` (see [configuration.md](configuration.md)). Without it every command that
+   calls BGG refuses to run and the daily sync does not start.
+2. Apply the schema (`darkbot.sql` for a fresh install, or the files in `migrations/` for an
+   existing database — see [deployment.md](deployment.md)).
+
+## Commands
+
+All commands support both prefix (`!`) and slash (`/`) syntax.
+
+### Member commands
+
+| Command | Description |
+|---------|-------------|
+| `bglink <bgg_username>` | Link your own BGG account. BGG must confirm the name, and a name already linked to another member is refused. Your collection is stored straight away. |
+| `bgunlink` | Unlink your BGG account and delete your stored games. |
+| `bgowners <game>` | Who in the community owns a game whose name contains `<game>`. |
+| `bgplayable <players> [minutes]` | Owned games that support `<players>`, and with `[minutes]` only those whose longest play time fits. |
+| `eventgames <event_id>` | For a Discord scheduled event: counts the interested members (bots not counted), lists the games owned by interested linked members that support that head count with each owner, and names interested members who have no link. Server only. |
+| `bgsearch <query>` | Search BGG and show details for the top result. |
+| `bginfo <bgg_id>` | Show BGG details for one game. |
+| `bggcollection <bgg_username>` | Show a BGG user's collection live from BGG. |
+
+### Owner and admin commands
+
+| Command | Description |
+|---------|-------------|
+| `manualbggupdate` | Bot owner only: run the library sync now. |
+| `adduser` | Administrators only: add a member to the users table. |
+
+`bgowners`, `bgplayable` and `eventgames` answer from the stored library only; they make no BGG
+request. Games come from members who are linked and enabled, and only games marked as owned are
+counted. Results show up to 25 games and say when more matched (`showing 25 of 30`).
+
+`bgplayable` with minutes leaves out games whose play time is not known yet, and says how many it
+left out. Play times fill in at the next daily sync.
+
+## BGG endpoints DarkBot uses
+
+DarkBot calls three BGG XML API2 endpoints, always with the `BGG_API_TOKEN` bearer token:
+
+| Endpoint | Used by | Request |
+|----------|---------|---------|
+| `https://boardgamegeek.com/xmlapi2/search` | `bgsearch` | `query=<text>` |
+| `https://boardgamegeek.com/xmlapi2/thing` | `bgsearch`, `bginfo` | `id=<bgg id>&stats=1` |
+| `https://boardgamegeek.com/xmlapi2/collection` | `bglink`, `bggcollection`, daily sync | `username=<name>&stats=1&subtype=boardgame` |
+
+When a BGG session cookie is configured, `collection` requests also send it with `showprivate=1`
+so members with private collections can be synced. `search` and `thing` results are shown to the
+member who asked and are not stored.
+
+DarkBot does not use the `hot`, `plays`, `user`, or forum endpoints.
+
+## BGG data DarkBot stores
+
+For each linked member (`users` table): the Discord user id, their display name, their BGG
+username, whether their collection was private at the last sync, and whether they are enabled.
+
+For each game in a linked member's collection (`boardgames` table): the BGG id, the name, the
+average rating, the collection status flags (owned, previously owned, for trade, want, want to
+play, want to buy, wishlist, preordered), the minimum and maximum player counts, the minimum and
+maximum play times, and the member's logged play count as reported in the collection.
+
+`bgunlink` deletes the member's stored games and clears their BGG username.
+
+This data stays in DarkBot's database and is used only by the BoardGames cog. No BGG data is sent
+to the Chatgpt cog or to OpenAI.
+
+## Daily sync
+
+Once a day at 09:00 UTC DarkBot fetches the `collection` of every linked, enabled member, stores
+each game, and deletes stored games that are no longer in that member's collection. A collection
+BGG refuses as private is marked private and skipped by later syncs until the member runs
+`bglink` again. If BGG rejects
+the bot's own token, the sync stops without changing any member. `manualbggupdate` runs the same
+sync on demand.
+
+## Credit
+
+Every reply built from BGG data carries the footer **Data from BoardGameGeek**.

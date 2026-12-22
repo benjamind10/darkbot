@@ -1,0 +1,440 @@
+import logging
+import re
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import discord
+import pytest
+from discord.ext import commands
+from utils.boardgames import BGG_CREDIT_FOOTER
+from utils.library import (
+    EVENT_GAMES_SQL,
+    LINKED_MEMBERS_SQL,
+    OWNERS_SQL,
+    PLAYABLE_SQL,
+    find_event_games,
+    find_owners,
+    find_playable,
+    linked_members,
+)
+
+LOGGER = logging.getLogger("tests.bgg_library")
+CHATGPT_COG = Path(__file__).resolve().parent.parent / "bot" / "cogs" / "Chatgpt.py"
+
+
+def _executed(pool):
+    return [call.args for call in pool.cursor.execute.await_args_list]
+
+
+def _cog(bot):
+    from bot.cogs.BoardGames import BoardGames
+
+    return BoardGames(bot)
+
+
+@pytest.fixture
+def send(monkeypatch):
+    mock = AsyncMock()
+    monkeypatch.setattr("bot.cogs.BoardGames.send_for_context", mock)
+    return mock
+
+
+def _ctx(guild=None):
+    return SimpleNamespace(
+        interaction=None,
+        author=SimpleNamespace(id=1, display_name="Caller"),
+        guild=guild,
+        command="library",
+    )
+
+
+def _sent_text(send):
+    parts = []
+    for call in send.await_args_list:
+        if len(call.args) > 1:
+            parts.append(call.args[1])
+        embed = call.kwargs.get("embed")
+        if embed is not None:
+            parts.append(embed.title or "")
+            parts.append(embed.description or "")
+    return "\n".join(parts)
+
+
+def _embeds(send):
+    return [c.kwargs["embed"] for c in send.await_args_list if "embed" in c.kwargs]
+
+
+# find_owners
+
+
+@pytest.mark.asyncio
+async def test_find_owners_groups_owners_of_one_bggid(mock_db_pool):
+    mock_db_pool.cursor.fetchall.return_value = [
+        (13, "Catan", "Alice", 1),
+        (13, "Catan", "Bob", 1),
+    ]
+    result = await find_owners(mock_db_pool, "catan")
+    assert result == [{"name": "Catan", "bggid": 13, "owners": ["Alice", "Bob"], "total": 1}]
+    assert _executed(mock_db_pool) == [(OWNERS_SQL, ("%catan%", 25))]
+
+
+def test_owners_sql_only_counts_owned_games_of_linked_enabled_members():
+    sql = " ".join(OWNERS_SQL.split())
+    assert "bg.own = TRUE" in sql
+    assert "u.bgguser IS NOT NULL" in sql
+    assert "u.isenabled = TRUE" in sql
+    assert "GROUP BY bggid" in sql
+    assert "ILIKE %s" in sql
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "pattern"),
+    [("100%", "%100\\%%"), ("a_b", "%a\\_b%"), ("c\\d", "%c\\\\d%")],
+)
+async def test_find_owners_escapes_like_wildcards(mock_db_pool, query, pattern):
+    mock_db_pool.cursor.fetchall.return_value = []
+    await find_owners(mock_db_pool, query)
+    assert _executed(mock_db_pool)[0][1][0] == pattern
+
+
+@pytest.mark.asyncio
+async def test_bgowners_no_match(bot, send):
+    cog = _cog(bot)
+    bot.db_pool.cursor.fetchall.return_value = []
+    await cog.bg_owners.callback(cog, _ctx(), game="Nonexistent")
+    assert "Nobody in the community owns" in send.await_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_bgowners_lists_owners_with_credit(bot, send):
+    cog = _cog(bot)
+    bot.db_pool.cursor.fetchall.return_value = [
+        (13, "Catan", "Alice", 1),
+        (13, "Catan", "Bob", 1),
+    ]
+    await cog.bg_owners.callback(cog, _ctx(), game="catan")
+    embeds = _embeds(send)
+    assert embeds and all(e.footer.text == BGG_CREDIT_FOOTER for e in embeds)
+    assert "Catan" in embeds[0].description
+    assert "Alice, Bob" in embeds[0].description
+
+
+@pytest.mark.asyncio
+async def test_bgowners_reports_limit(bot, send):
+    cog = _cog(bot)
+    bot.db_pool.cursor.fetchall.return_value = [(i, f"Game {i:02}", "Alice", 30) for i in range(25)]
+    await cog.bg_owners.callback(cog, _ctx(), game="game")
+    assert _executed(bot.db_pool)[0][1][1] == 25
+    assert "showing 25 of 30" in _sent_text(send)
+
+
+# find_playable
+
+
+@pytest.mark.asyncio
+async def test_find_playable_params_and_shape(mock_db_pool):
+    mock_db_pool.cursor.fetchall.return_value = [
+        (5, "Azul", 2, 4, 45, "Alice", 1, 0),
+        (5, "Azul", 2, 4, 45, "Bob", 1, 0),
+    ]
+    result = await find_playable(mock_db_pool, 4)
+    assert result == [
+        {
+            "name": "Azul",
+            "bggid": 5,
+            "minplayers": 2,
+            "maxplayers": 4,
+            "maxplaytime": 45,
+            "owners": ["Alice", "Bob"],
+            "total": 1,
+            "unknown_playtime": 0,
+        }
+    ]
+    assert _executed(mock_db_pool) == [(PLAYABLE_SQL, (4, 4, None, None, None, 25))]
+
+
+@pytest.mark.asyncio
+async def test_find_playable_passes_minutes(mock_db_pool):
+    mock_db_pool.cursor.fetchall.return_value = []
+    await find_playable(mock_db_pool, 4, 60, limit=10)
+    assert _executed(mock_db_pool) == [(PLAYABLE_SQL, (4, 4, 60, 60, 60, 10))]
+
+
+def test_playable_sql_filters_player_range_and_playtime():
+    sql = " ".join(PLAYABLE_SQL.split())
+    assert "bg.own = TRUE" in sql
+    assert "u.bgguser IS NOT NULL" in sql
+    assert "u.isenabled = TRUE" in sql
+    assert "bg.maxplayers > 0" in sql
+    assert "bg.minplayers <= %s::integer AND bg.maxplayers >= %s::integer" in sql
+    assert "g.maxplaytime <= %s::integer" in sql
+    assert "maxplaytime IS NULL" in sql
+    assert "NULLIF(bg.maxplaytime, 0)" in sql
+
+
+@pytest.mark.asyncio
+async def test_bgplayable_notes_excluded_unknown_playtime(bot, send):
+    cog = _cog(bot)
+    bot.db_pool.cursor.fetchall.return_value = [(5, "Azul", 2, 4, 45, "Alice", 1, 2)]
+    await cog.bg_playable.callback(cog, _ctx(), 4, 60)
+    text = _sent_text(send)
+    assert "Azul" in text
+    assert "2 games with no known play time" in text
+    assert all(e.footer.text == BGG_CREDIT_FOOTER for e in _embeds(send))
+
+
+@pytest.mark.asyncio
+async def test_bgplayable_nothing_fits(bot, send):
+    cog = _cog(bot)
+    bot.db_pool.cursor.fetchall.return_value = []
+    await cog.bg_playable.callback(cog, _ctx(), 4, 60)
+    text = send.await_args.args[1]
+    assert "No game in the community library fits 4 players within 60 minutes" in text
+    assert "no known play time" in text
+
+
+@pytest.mark.asyncio
+async def test_bgplayable_reports_limit(bot, send):
+    cog = _cog(bot)
+    bot.db_pool.cursor.fetchall.return_value = [
+        (i, f"Game {i:02}", 1, 4, 30, "Alice", 30, 0) for i in range(25)
+    ]
+    await cog.bg_playable.callback(cog, _ctx(), 4, None)
+    assert "showing 25 of 30" in _sent_text(send)
+
+
+@pytest.mark.asyncio
+async def test_bgplayable_refuses_non_positive_players(bot, send):
+    cog = _cog(bot)
+    await cog.bg_playable.callback(cog, _ctx(), 0, None)
+    assert not _executed(bot.db_pool)
+    assert "at least 1" in send.await_args.args[1]
+
+
+# linked_members / find_event_games
+
+
+@pytest.mark.asyncio
+async def test_linked_members_maps_by_discord_id(mock_db_pool):
+    mock_db_pool.cursor.fetchall.return_value = [(100, 7, "Alice", "alicebgg")]
+    result = await linked_members(mock_db_pool, [100, 200])
+    assert result == {100: {"id": 7, "name": "Alice", "bgguser": "alicebgg"}}
+    assert _executed(mock_db_pool) == [(LINKED_MEMBERS_SQL, ([100, 200],))]
+    sql = " ".join(LINKED_MEMBERS_SQL.split())
+    assert "bgguser IS NOT NULL" in sql and "isenabled = TRUE" in sql
+
+
+@pytest.mark.asyncio
+async def test_find_event_games_groups_and_passes_params(mock_db_pool):
+    mock_db_pool.cursor.fetchall.return_value = [
+        (13, "Catan", 3, 4, "Alice"),
+        (13, "Catan", 3, 4, "Bob"),
+        (20, "Dixit", 3, 6, "Bob"),
+    ]
+    result = await find_event_games(mock_db_pool, [7, 8], 4)
+    assert result == [
+        {
+            "name": "Catan",
+            "bggid": 13,
+            "minplayers": 3,
+            "maxplayers": 4,
+            "owners": ["Alice", "Bob"],
+        },
+        {"name": "Dixit", "bggid": 20, "minplayers": 3, "maxplayers": 6, "owners": ["Bob"]},
+    ]
+    assert _executed(mock_db_pool) == [(EVENT_GAMES_SQL, ([7, 8], 4, 4))]
+
+
+def test_event_games_sql_restricts_to_given_owners():
+    sql = " ".join(EVENT_GAMES_SQL.split())
+    assert "bg.own = TRUE" in sql
+    assert "bg.userid = ANY(%s::integer[])" in sql
+    assert "bg.minplayers <= %s::integer AND bg.maxplayers >= %s::integer" in sql
+
+
+# /eventgames
+
+
+def _user(uid, name, bot=False):
+    return SimpleNamespace(id=uid, display_name=name, bot=bot)
+
+
+class _Event:
+    def __init__(self, users, name="Game Night"):
+        self.name = name
+        self._users = users
+        self.users_calls = []
+
+    def users(self, **kwargs):
+        self.users_calls.append(kwargs)
+
+        async def gen():
+            for user in self._users:
+                yield user
+
+        return gen()
+
+
+def _guild(event=None, exc=None):
+    fetch = AsyncMock(side_effect=exc) if exc else AsyncMock(return_value=event)
+    return SimpleNamespace(fetch_scheduled_event=fetch)
+
+
+@pytest.mark.asyncio
+async def test_eventgames_head_count_excludes_bots_and_names_unlinked(bot, send, monkeypatch):
+    users = [_user(i, f"Linked{i}") for i in range(1, 5)]
+    users += [_user(5, "RoboBot", bot=True), _user(6, "Nolink")]
+    event = _Event(users)
+    linked = {i: {"id": 100 + i, "name": f"Linked{i}", "bgguser": f"b{i}"} for i in range(1, 5)}
+    linked_mock = AsyncMock(return_value=linked)
+    games_mock = AsyncMock(
+        return_value=[
+            {
+                "name": "Catan",
+                "bggid": 13,
+                "minplayers": 3,
+                "maxplayers": 5,
+                "owners": ["Linked1"],
+            }
+        ]
+    )
+    monkeypatch.setattr("bot.cogs.BoardGames.linked_members", linked_mock)
+    monkeypatch.setattr("bot.cogs.BoardGames.find_event_games", games_mock)
+    cog = _cog(bot)
+
+    await cog.event_games.callback(cog, _ctx(_guild(event)), "123")
+
+    assert linked_mock.await_args.args[1] == [1, 2, 3, 4, 6]
+    games_mock.assert_awaited_once_with(bot.db_pool, [101, 102, 103, 104], 5)
+    text = _sent_text(send)
+    assert "5 interested" in text
+    assert "Catan" in text and "Linked1" in text
+    assert "Nolink" in text and "RoboBot" not in text
+    assert "Use /bglink to add yours" in text
+    assert all(e.footer.text == BGG_CREDIT_FOOTER for e in _embeds(send))
+
+
+@pytest.mark.asyncio
+async def test_eventgames_counts_all_interested_users(bot, send, monkeypatch):
+    event = _Event([_user(i, f"U{i}") for i in range(1, 121)])
+    linked_mock = AsyncMock(return_value={1: {"id": 9, "name": "U1", "bgguser": "u1"}})
+    games_mock = AsyncMock(return_value=[])
+    monkeypatch.setattr("bot.cogs.BoardGames.linked_members", linked_mock)
+    monkeypatch.setattr("bot.cogs.BoardGames.find_event_games", games_mock)
+    cog = _cog(bot)
+
+    await cog.event_games.callback(cog, _ctx(_guild(event)), "123")
+
+    assert event.users_calls == [{"limit": None}]
+    assert len(linked_mock.await_args.args[1]) == 120
+    games_mock.assert_awaited_once_with(bot.db_pool, [9], 120)
+    assert "120 interested" in _sent_text(send)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_id", "exc"),
+    [
+        ("not-a-number", None),
+        ("999", discord.NotFound(MagicMock(status=404, reason="Not Found"), "Unknown Event")),
+    ],
+)
+async def test_eventgames_event_not_found(bot, send, event_id, exc):
+    cog = _cog(bot)
+    await cog.event_games.callback(cog, _ctx(_guild(exc=exc)), event_id)
+    assert send.await_args.args[1] == f"❌ Event with ID `{event_id}` not found."
+    bot.db_pool.connection.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_eventgames_nobody_interested(bot, send):
+    cog = _cog(bot)
+    event = _Event([_user(5, "RoboBot", bot=True)])
+    await cog.event_games.callback(cog, _ctx(_guild(event)), "123")
+    assert send.await_args.args[1] == "Nobody is interested in Game Night yet."
+    bot.db_pool.connection.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_eventgames_interested_but_none_linked(bot, send, monkeypatch):
+    event = _Event([_user(1, "Ann"), _user(2, "Ben")])
+    games_mock = AsyncMock()
+    monkeypatch.setattr("bot.cogs.BoardGames.linked_members", AsyncMock(return_value={}))
+    monkeypatch.setattr("bot.cogs.BoardGames.find_event_games", games_mock)
+    cog = _cog(bot)
+
+    await cog.event_games.callback(cog, _ctx(_guild(event)), "123")
+
+    games_mock.assert_not_awaited()
+    text = _sent_text(send)
+    assert "2 interested" in text
+    assert "no linked members yet" in text
+    assert "Ann" in text and "Ben" in text
+
+
+@pytest.mark.asyncio
+async def test_eventgames_only_lists_games_of_interested_owners(bot, send):
+    """Owners come from the interested users' rows only: the SQL is bound to their ids."""
+    event = _Event([_user(1, "Ann"), _user(2, "Ben")])
+    bot.db_pool.cursor.fetchall.side_effect = [
+        [(1, 11, "Ann", "annbgg")],
+        [(13, "Catan", 2, 4, "Ann")],
+    ]
+    cog = _cog(bot)
+
+    await cog.event_games.callback(cog, _ctx(_guild(event)), "123")
+
+    executed = _executed(bot.db_pool)
+    assert executed[1] == (EVENT_GAMES_SQL, ([11], 2, 2))
+    text = _sent_text(send)
+    assert "Catan" in text and "Ann" in text
+    assert "Ben" in text
+
+
+@pytest.mark.asyncio
+async def test_eventgames_db_failure_replies_error_without_embed(bot, send, caplog):
+    event = _Event([_user(1, "Ann")])
+    bot.db_pool.cursor.execute.side_effect = RuntimeError("db down")
+    cog = _cog(bot)
+
+    with caplog.at_level(logging.ERROR):
+        await cog.event_games.callback(cog, _ctx(_guild(event)), "123")
+
+    assert not _embeds(send)
+    assert "Failed to read the community library" in send.await_args.args[1]
+    assert "db down" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_bgowners_db_failure_replies_error_without_embed(bot, send, caplog):
+    bot.db_pool.cursor.execute.side_effect = RuntimeError("db down")
+    cog = _cog(bot)
+
+    with caplog.at_level(logging.ERROR):
+        await cog.bg_owners.callback(cog, _ctx(), game="catan")
+
+    assert not _embeds(send)
+    assert "Failed to read the community library" in send.await_args.args[1]
+    assert "db down" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_eventgames_refuses_direct_messages():
+    from bot.cogs.BoardGames import BoardGames
+
+    ctx = SimpleNamespace(guild=None)
+    with pytest.raises(commands.NoPrivateMessage):
+        for check in BoardGames.event_games.checks:
+            check(ctx)
+
+
+# Chatgpt isolation
+
+
+def test_chatgpt_cog_imports_no_bgg_module():
+    source = CHATGPT_COG.read_text()
+    assert not re.search(
+        r"utils\.(library|boardgames)|from utils import .*(library|boardgames)", source
+    )
