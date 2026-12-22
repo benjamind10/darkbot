@@ -478,6 +478,22 @@ async def test_eventgames_busy_event_fits_one_message(bot, send, monkeypatch):
     assert "Member26" not in embeds[0].description
 
 
+@pytest.mark.asyncio
+async def test_library_list_too_long_for_one_page_is_one_message(bot, send):
+    owners = [f"A Member With A Long Name {i:02}" for i in range(12)]
+    bot.db_pool.cursor.fetchall.return_value = [
+        (i, f"Game {i:02}", owner, 25) for i in range(25) for owner in owners
+    ]
+    cog = _cog(bot)
+
+    await cog.bg_owners.callback(cog, _ctx(), game="game")
+
+    send.assert_awaited_once()
+    view = send.await_args.kwargs["view"]
+    assert len(view.embeds) > 1
+    assert view.message is send.return_value
+
+
 # Chatgpt isolation
 
 

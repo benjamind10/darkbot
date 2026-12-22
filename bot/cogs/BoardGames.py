@@ -9,12 +9,20 @@ import asyncio
 import datetime
 
 import discord
+from discord import app_commands
 from discord.ext import commands, tasks
 from utils import boardgames as bg_utils
 from utils.bgg_search import find_bgg_games
 from utils.discord_context import defer_if_interaction, send_for_context
 from utils.game_facts import refresh_game_facts, stored_game_facts
-from utils.library import find_event_games, find_owners, find_playable, linked_members
+from utils.library import (
+    find_event_games,
+    find_owners,
+    find_playable,
+    linked_members,
+    suggest_games,
+)
+from utils.pager import PagerView
 
 
 class BoardGames(commands.Cog):
@@ -160,9 +168,11 @@ class BoardGames(commands.Cog):
     # Library lists are capped at 25 games, so give them room to fit one message (Discord allows 4096).
     LIBRARY_PAGE = {"max_lines": 40, "max_length": 3900}
 
-    async def _send_paginated_embeds(self, ctx, games, title, color, max_lines=25, max_length=2048):
+    async def _send_paginated_embeds(
+        self, ctx, games, title, color, max_lines=25, max_length=2048, view=None
+    ):
         """
-        Helper function to send a paginated embed message list to Discord.
+        Helper function to send a list as one message, with buttons when it has several pages.
 
         Args:
             ctx (commands.Context): The command context.
@@ -171,6 +181,8 @@ class BoardGames(commands.Cog):
             color (discord.Color): Embed color.
             max_lines (int): Most lines per page.
             max_length (int): Most characters per page, not counting line breaks.
+            view (PagerView | None): Buttons to use instead of the plain ones, also shown when
+                there is only one page. It is given the pages built here.
         """
         pages = []
         current_page = []
@@ -187,16 +199,53 @@ class BoardGames(commands.Cog):
         if current_page:
             pages.append(current_page)
 
+        if not pages:
+            return
+
+        embeds = []
         for i, page in enumerate(pages):
-            description = "\n".join(page)
             embed = discord.Embed(
                 title=f"{title} (Page {i + 1} of {len(pages)})",
-                description=description,
+                description="\n".join(page),
                 color=color,
             )
             embed.set_footer(text=bg_utils.BGG_CREDIT_FOOTER)
-            await send_for_context(ctx, embed=embed)
-            self.bot.logger.info(f"Sent page {i + 1} of {len(pages)} for {title}")
+            embeds.append(embed)
+
+        if view is not None:
+            view.set_pages(embeds)
+        elif len(embeds) > 1:
+            view = PagerView(embeds)
+
+        if view is None:
+            await send_for_context(ctx, embed=embeds[0])
+        else:
+            view.message = await send_for_context(ctx, embed=embeds[0], view=view)
+        self.bot.logger.info(f"Sent {title} ({len(embeds)} pages)")
+
+    MAX_CHOICES = 25
+    MAX_CHOICE_LENGTH = 100
+    # Discord drops suggestions that take longer than 3 seconds.
+    SUGGEST_TIMEOUT = 2.0
+
+    async def _suggested_games(self, text: str) -> list[dict]:
+        """Library games matching the text, or none when the database fails or is slow."""
+        query = asyncio.create_task(suggest_games(self.bot.db_pool, text, self.MAX_CHOICES))
+        # Not asyncio.timeout: it waits for the cancelled query to clean up, which can take
+        # longer than Discord allows when the database hangs.
+        done, _ = await asyncio.wait({query}, timeout=self.SUGGEST_TIMEOUT)
+        if not done:
+            query.cancel()
+            self.bot.logger.warning("Game suggestions: no answer from the database in time")
+            return []
+        try:
+            return query.result()
+        except Exception as e:
+            self.bot.logger.warning("Game suggestions failed: %r", e)
+            return []
+
+    def _choice_text(self, text: str) -> str:
+        return text[: self.MAX_CHOICE_LENGTH].rstrip()
 
     @commands.hybrid_command(
         name="bgsearch", help="Search BGG for board games. Example: !bgsearch Catan"
@@ -315,6 +364,16 @@ class BoardGames(commands.Cog):
             return
 
         await self._send_bgg_info_result(ctx, game, status, game_id)
+
+    @boardgame_info.autocomplete("game_id")
+    async def suggest_game_ids(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        """Suggest library games by name; picking one submits its BGG ID."""
+        return [
+            app_commands.Choice(name=self._choice_text(game["name"]), value=str(game["bggid"]))
+            for game in await self._suggested_games(current)
+        ]
 
     @commands.hybrid_command(
         name="bggcollection", help="Fetch a BGG user's collection by username."
@@ -556,6 +615,15 @@ class BoardGames(commands.Cog):
             ctx, lines, title, self.bot.embed_color, **self.LIBRARY_PAGE
         )
 
+    @bg_owners.autocomplete("game")
+    async def suggest_owned_names(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        """Suggest the names of library games, each name once."""
+        games = await self._suggested_games(current)
+        names = dict.fromkeys(self._choice_text(game["name"]) for game in games)
+        return [app_commands.Choice(name=name, value=name) for name in names]
+
     @commands.hybrid_command(
         name="bgplayable",
         help="List community games for N players, optionally within M minutes. Example: !bgplayable 4 60",
@@ -699,6 +767,27 @@ class BoardGames(commands.Cog):
         await self._send_paginated_embeds(
             ctx, lines, f"Games for {event.name}", self.bot.embed_color, **self.LIBRARY_PAGE
         )
+
+    @event_games.autocomplete("event_id")
+    async def suggest_events(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        """Suggest the server's scheduled and active events by name, soonest first."""
+        if interaction.guild is None:
+            return []
+        open_statuses = (discord.EventStatus.scheduled, discord.EventStatus.active)
+        events = sorted(
+            (
+                event
+                for event in interaction.guild.scheduled_events
+                if event.status in open_statuses and current.casefold() in event.name.casefold()
+            ),
+            key=lambda event: event.start_time,
+        )
+        return [
+            app_commands.Choice(name=self._choice_text(event.name), value=str(event.id))
+            for event in events[: self.MAX_CHOICES]
+        ]
 
     @commands.hybrid_command(
         name="manualbggupdate", help="Trigger manual BGG update for all users (owner only)."

@@ -282,6 +282,29 @@ async def test_bgg_collection_command_uses_api2_collection_xml(bot, mock_http_se
     assert embed.footer.text == BGG_CREDIT_FOOTER
 
 
+@pytest.mark.asyncio
+async def test_bgg_collection_of_500_games_is_one_message(bot, mock_http_session, monkeypatch):
+    from bot.cogs.BoardGames import BoardGames
+
+    bot.config.services.bgg_api_token = TEST_TOKEN
+    items = "".join(f"<item objectid='{i}'><name>G{i}</name></item>" for i in range(1, 501))
+    mock_http_session.mocked.get(
+        _collection_url("Collector"), status=200, body=f"<items>{items}</items>"
+    )
+    send = AsyncMock()
+    monkeypatch.setattr("bot.cogs.BoardGames.send_for_context", send)
+    cog = BoardGames(bot)
+
+    await cog.bgg_collection.callback(cog, SimpleNamespace(interaction=None), "Collector")
+
+    send.assert_awaited_once()
+    pages = send.await_args.kwargs["view"].embeds
+    assert send.await_args.kwargs["embed"] is pages[0]
+    assert pages[-1].title == f"Collector's BGG Collection (Page {len(pages)} of {len(pages)})"
+    shown = [line for page in pages for line in page.description.split("\n")]
+    assert len(shown) == 500
+
+
 def test_parse_bgg_collection_malformed_xml():
     assert parse_bgg_collection("<items><item></items>") == []
 

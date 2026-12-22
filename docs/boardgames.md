@@ -40,6 +40,23 @@ All commands support both prefix (`!`) and slash (`/`) syntax.
 request. Games come from members who are linked and enabled, and only games marked as owned are
 counted. Results show up to 25 games and say when more matched (`showing 25 of 30`).
 
+Lists longer than one page arrive as one message with **Previous** and **Next** buttons. Anyone may
+turn the pages. The buttons are disabled 10 minutes after the last click. Buttons sent before the
+bot restarted stay visible but no longer work; run the command again.
+
+With slash commands, Discord suggests values while you type:
+
+| Option | Suggestions |
+|--------|-------------|
+| `bgowners` `game` | Names of games in the community library |
+| `bginfo` `game_id` | The same games by name; picking one fills in its BGG ID |
+| `eventgames` `event_id` | The server's scheduled and active events, soonest first |
+
+Suggestions show up to 25 matches. For games, names that start with the typed text come first, then
+the most owned. You can still type any other value, and prefix commands work without suggestions.
+If the database fails or takes longer than 2 seconds, no games are suggested and a warning is
+logged.
+
 `bgplayable` with minutes leaves out games whose play time is not known yet, and says how many it
 left out. Play times fill in at the next daily sync.
 

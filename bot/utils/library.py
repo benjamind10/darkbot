@@ -112,13 +112,31 @@ WHERE g.pos <= %s
 ORDER BY g.pos, o.owner;
 """
 
+# The name shown is one that matched, because members can store different titles for one game.
+# Parameters: starts (prefix pattern), contains (pattern), limit. Rows: (bggid, name).
+SUGGEST_GAMES_SQL = """
+SELECT bg.bggid,
+       coalesce(min(bg.name) FILTER (WHERE bg.name ILIKE %(starts)s),
+                min(bg.name) FILTER (WHERE bg.name ILIKE %(contains)s)) AS name
+FROM boardgames bg
+JOIN users u ON u.id = bg.userid
+WHERE bg.own = TRUE AND u.bgguser IS NOT NULL AND u.isenabled = TRUE
+GROUP BY bg.bggid
+HAVING bool_or(bg.name ILIKE %(contains)s)
+ORDER BY bool_or(bg.name ILIKE %(starts)s) DESC, count(*) DESC, 2, bg.bggid
+LIMIT %(limit)s;
+"""
+
+
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
 
 def _like_pattern(text: str) -> str:
-    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return f"%{escaped}%"
+    return f"%{_escape_like(text)}%"
 
 
-async def _fetch(db_pool, sql: str, params: tuple) -> list:
+async def _fetch(db_pool, sql: str, params: tuple | dict) -> list:
     async with db_pool.connection() as conn:
         async with conn.cursor() as cursor:
             await cursor.execute(sql, params)
@@ -188,3 +206,13 @@ async def find_event_games(
     params = (list(user_ids), head_count, head_count, limit)
     rows = await _fetch(db_pool, EVENT_GAMES_SQL, params)
     return _add_trailing(_group(rows, 4, ("minplayers", "maxplayers")), rows, 5, ("total",))
+
+
+async def suggest_games(db_pool, text: str, limit: int = 25) -> list[dict]:
+    """Owned games whose name contains the text.
+
+    Names that start with the text come first, then the games most members own.
+    """
+    params = {"starts": f"{_escape_like(text)}%", "contains": _like_pattern(text), "limit": limit}
+    rows = await _fetch(db_pool, SUGGEST_GAMES_SQL, params)
+    return [{"name": row[1], "bggid": row[0]} for row in rows]
