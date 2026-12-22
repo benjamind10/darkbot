@@ -123,7 +123,10 @@ class BoardGames(commands.Cog):
         await send_for_context(ctx, f"Failed to retrieve game info from BGG.")
         self.bot.logger.error("BGG info fetch failed for %s, status: %s", game_id, status)
 
-    async def _send_paginated_embeds(self, ctx, games, title, color):
+    # Library lists are capped at 25 games, so give them room to fit one message (Discord allows 4096).
+    LIBRARY_PAGE = {"max_lines": 40, "max_length": 3900}
+
+    async def _send_paginated_embeds(self, ctx, games, title, color, max_lines=25, max_length=2048):
         """
         Helper function to send a paginated embed message list to Discord.
 
@@ -132,19 +135,15 @@ class BoardGames(commands.Cog):
             games (List[str]): List of game description strings.
             title (str): Embed title.
             color (discord.Color): Embed color.
+            max_lines (int): Most lines per page.
+            max_length (int): Most characters per page, not counting line breaks.
         """
-        EMBED_MAX_DESC_LENGTH = 2048
-        EMBED_MAX_FIELDS = 25
-
         pages = []
         current_page = []
         current_length = 0
 
         for game in games:
-            if (
-                current_length + len(game) > EMBED_MAX_DESC_LENGTH
-                or len(current_page) >= EMBED_MAX_FIELDS
-            ):
+            if current_length + len(game) > max_length or len(current_page) >= max_lines:
                 pages.append(current_page)
                 current_page = []
                 current_length = 0
@@ -407,6 +406,15 @@ class BoardGames(commands.Cog):
             return
 
         try:
+            if games:
+                await bg_utils.flag_expansions(
+                    self.bot.http_session,
+                    self.bot.logger,
+                    bgg_username,
+                    games,
+                    cookie_value=self.bot.config.services.bgg_cookie,
+                    api_token=self._bgg_api_token(),
+                )
             result = await bg_utils.store_collection(
                 self.bot.db_pool, self.bot.logger, user_id, games
             )
@@ -446,6 +454,7 @@ class BoardGames(commands.Cog):
             return
         await send_for_context(ctx, "Unlinked your BGG account and removed your stored games.")
 
+    MAX_UNLINKED_NAMES = 15
     LIBRARY_ERROR_MESSAGE = "Failed to read the community library. Try again later."
 
     @staticmethod
@@ -484,7 +493,9 @@ class BoardGames(commands.Cog):
 
         title = f"Who owns '{game}'{self._shown_of(len(games), games[0]['total'])}"
         lines = [self._owners_line(g) for g in games]
-        await self._send_paginated_embeds(ctx, lines, title, self.bot.embed_color)
+        await self._send_paginated_embeds(
+            ctx, lines, title, self.bot.embed_color, **self.LIBRARY_PAGE
+        )
 
     @commands.hybrid_command(
         name="bgplayable",
@@ -537,7 +548,9 @@ class BoardGames(commands.Cog):
         title = (
             f"Games for {players} players{within}{self._shown_of(len(games), games[0]['total'])}"
         )
-        await self._send_paginated_embeds(ctx, lines, title, self.bot.embed_color)
+        await self._send_paginated_embeds(
+            ctx, lines, title, self.bot.embed_color, **self.LIBRARY_PAGE
+        )
 
     @commands.hybrid_command(
         name="eventgames",
@@ -591,15 +604,20 @@ class BoardGames(commands.Cog):
         elif not games:
             lines.append(f"No game owned by the interested members fits {head_count} players.")
         else:
+            shown = self._shown_of(len(games), games[0]["total"])
+            lines.append(f"Games that fit, most owned first{shown}:")
             lines.extend(self._owners_line(g) for g in games)
 
         unlinked = [m.display_name for m in members if m.id not in linked]
         if unlinked:
-            lines.append("**Interested without a BGG link** (Use /bglink to add yours):")
-            lines.extend(f"- {name}" for name in unlinked)
+            names = ", ".join(unlinked[: self.MAX_UNLINKED_NAMES])
+            more = len(unlinked) - self.MAX_UNLINKED_NAMES
+            if more > 0:
+                names += f" and {more} more"
+            lines.append(f"**Interested without a BGG link:** {names}. Use /bglink to add yours.")
 
         await self._send_paginated_embeds(
-            ctx, lines, f"Games for {event.name}", self.bot.embed_color
+            ctx, lines, f"Games for {event.name}", self.bot.embed_color, **self.LIBRARY_PAGE
         )
 
     @commands.hybrid_command(

@@ -23,29 +23,41 @@ WHERE g.pos <= %s
 ORDER BY g.pos, o.owner;
 """
 
+# Members' rows can differ: a game is an expansion when any member's row says so, and
+# lists put the games most members own first, then the best BGG rating.
+
 # Parameters: (players, players, max minutes or NULL, max minutes or NULL,
 # max minutes or NULL, game limit).
 # Rows: (bggid, name, minplayers, maxplayers, maxplaytime, owner, total games,
 # games left out because their play time is unknown). BGG reports an unknown play time as 0.
 PLAYABLE_SQL = """
-WITH owned AS (
+WITH facts AS (
+    SELECT bggid, coalesce(bool_or(isexpansion), FALSE) AS isexpansion, max(bggrating) AS rating
+    FROM boardgames
+    GROUP BY bggid
+),
+owned AS (
     SELECT bg.bggid, bg.name, bg.minplayers, bg.maxplayers,
-           NULLIF(bg.maxplaytime, 0) AS maxplaytime, u.name AS owner
+           NULLIF(bg.maxplaytime, 0) AS maxplaytime, u.name AS owner, facts.rating
     FROM boardgames bg
     JOIN users u ON u.id = bg.userid
+    JOIN facts ON facts.bggid = bg.bggid AND NOT facts.isexpansion
     WHERE bg.own = TRUE AND u.bgguser IS NOT NULL AND u.isenabled = TRUE
       AND bg.maxplayers > 0
       AND bg.minplayers <= %s::integer AND bg.maxplayers >= %s::integer
 ),
 games AS (
     SELECT bggid, min(name) AS name, min(minplayers) AS minplayers,
-           max(maxplayers) AS maxplayers, max(maxplaytime) AS maxplaytime
+           max(maxplayers) AS maxplayers, max(maxplaytime) AS maxplaytime,
+           count(*) AS owners, max(rating) AS rating
     FROM owned
     GROUP BY bggid
 ),
 fitting AS (
     SELECT g.*,
-           row_number() OVER (ORDER BY g.name, g.bggid) AS pos,
+           row_number() OVER (
+               ORDER BY g.owners DESC, g.rating DESC NULLS LAST, g.name, g.bggid
+           ) AS pos,
            count(*) OVER () AS total
     FROM games g
     WHERE %s::integer IS NULL OR g.maxplaytime <= %s::integer
@@ -66,16 +78,37 @@ FROM users
 WHERE discorduser = ANY(%s::bigint[]) AND bgguser IS NOT NULL AND isenabled = TRUE;
 """
 
-# Parameters: (users.id values as a list, head count, head count).
-# Rows: (bggid, name, minplayers, maxplayers, owner).
+# Parameters: (users.id values as a list, head count, head count, game limit).
+# Rows: (bggid, name, minplayers, maxplayers, owner, total games).
 EVENT_GAMES_SQL = """
-SELECT bg.bggid, bg.name, bg.minplayers, bg.maxplayers, u.name AS owner
-FROM boardgames bg
-JOIN users u ON u.id = bg.userid
-WHERE bg.own = TRUE AND bg.userid = ANY(%s::integer[])
-  AND bg.maxplayers > 0
-  AND bg.minplayers <= %s::integer AND bg.maxplayers >= %s::integer
-ORDER BY bg.name, bg.bggid, u.name;
+WITH facts AS (
+    SELECT bggid, coalesce(bool_or(isexpansion), FALSE) AS isexpansion, max(bggrating) AS rating
+    FROM boardgames
+    GROUP BY bggid
+),
+owned AS (
+    SELECT bg.bggid, bg.name, bg.minplayers, bg.maxplayers, u.name AS owner, facts.rating
+    FROM boardgames bg
+    JOIN users u ON u.id = bg.userid
+    JOIN facts ON facts.bggid = bg.bggid AND NOT facts.isexpansion
+    WHERE bg.own = TRUE AND bg.userid = ANY(%s::integer[])
+      AND bg.maxplayers > 0
+      AND bg.minplayers <= %s::integer AND bg.maxplayers >= %s::integer
+),
+games AS (
+    SELECT bggid, min(name) AS name, min(minplayers) AS minplayers, max(maxplayers) AS maxplayers,
+           row_number() OVER (
+               ORDER BY count(*) DESC, max(rating) DESC NULLS LAST, min(name), bggid
+           ) AS pos,
+           count(*) OVER () AS total
+    FROM owned
+    GROUP BY bggid
+)
+SELECT g.bggid, g.name, g.minplayers, g.maxplayers, o.owner, g.total
+FROM games g
+JOIN owned o ON o.bggid = g.bggid
+WHERE g.pos <= %s
+ORDER BY g.pos, o.owner;
 """
 
 
@@ -144,7 +177,13 @@ async def linked_members(db_pool, discord_ids: list[int]) -> dict[int, dict]:
     return {row[0]: {"id": row[1], "name": row[2], "bgguser": row[3]} for row in rows}
 
 
-async def find_event_games(db_pool, user_ids: list[int], head_count: int) -> list[dict]:
-    """Games owned by the given users that fit the head count, each with its owners."""
-    rows = await _fetch(db_pool, EVENT_GAMES_SQL, (list(user_ids), head_count, head_count))
-    return _group(rows, 4, ("minplayers", "maxplayers"))
+async def find_event_games(
+    db_pool, user_ids: list[int], head_count: int, limit: int = 25
+) -> list[dict]:
+    """Games owned by the given users that fit the head count, each with its owners.
+
+    Each entry also carries "total": how many games fit before the limit.
+    """
+    params = (list(user_ids), head_count, head_count, limit)
+    rows = await _fetch(db_pool, EVENT_GAMES_SQL, params)
+    return _add_trailing(_group(rows, 4, ("minplayers", "maxplayers")), rows, 5, ("total",))

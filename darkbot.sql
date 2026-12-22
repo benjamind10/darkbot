@@ -38,6 +38,8 @@ create table boardgames
     minplaytime  integer,
     numplays     integer,
     maxplaytime  integer,
+    bggrating    double precision,
+    isexpansion  boolean,
     constraint unique_userid_bggid
         unique (userid, bggid)
 );
@@ -174,7 +176,7 @@ $$;
 
 alter function set_bgg_private(integer, boolean) owner to postgres;
 
-create function upsert_boardgame(p_userid integer, p_name character varying, p_bggid integer, p_avgrating double precision, p_own boolean, p_prevowned boolean, p_fortrade boolean, p_want boolean, p_wanttoplay boolean, p_wanttobuy boolean, p_wishlist boolean, p_preordered boolean, p_minplayers integer, p_maxplayers integer, p_minplaytime integer, p_numplays integer, p_maxplaytime integer) returns text
+create function upsert_boardgame(p_userid integer, p_name character varying, p_bggid integer, p_avgrating double precision, p_own boolean, p_prevowned boolean, p_fortrade boolean, p_want boolean, p_wanttoplay boolean, p_wanttobuy boolean, p_wishlist boolean, p_preordered boolean, p_minplayers integer, p_maxplayers integer, p_minplaytime integer, p_numplays integer, p_maxplaytime integer, p_bggrating double precision, p_isexpansion boolean) returns text
     language plpgsql
 as
 $$
@@ -182,9 +184,11 @@ DECLARE
     result_id INTEGER;
 BEGIN
     INSERT INTO boardgames (userid, name, bggid, avgrating, own, prevowned, fortrade, want, wanttoplay, wanttobuy,
-                            wishlist, preordered, minplayers, maxplayers, minplaytime, numplays, maxplaytime)
+                            wishlist, preordered, minplayers, maxplayers, minplaytime, numplays, maxplaytime,
+                            bggrating, isexpansion)
     VALUES (p_userid, p_name, p_bggid, p_avgrating, p_own, p_prevowned, p_fortrade, p_want, p_wanttoplay, p_wanttobuy,
-            p_wishlist, p_preordered, p_minplayers, p_maxplayers, p_minplaytime, p_numplays, p_maxplaytime)
+            p_wishlist, p_preordered, p_minplayers, p_maxplayers, p_minplaytime, p_numplays, p_maxplaytime,
+            p_bggrating, p_isexpansion)
     ON CONFLICT (userid, bggid) DO UPDATE SET
                                       name        = EXCLUDED.name,
                                       avgrating   = EXCLUDED.avgrating,
@@ -200,7 +204,9 @@ BEGIN
                                       maxplayers  = EXCLUDED.maxplayers,
                                       minplaytime = EXCLUDED.minplaytime,
                                       numplays    = EXCLUDED.numplays,
-                                      maxplaytime = EXCLUDED.maxplaytime
+                                      maxplaytime = EXCLUDED.maxplaytime,
+                                      bggrating   = coalesce(EXCLUDED.bggrating, boardgames.bggrating),
+                                      isexpansion = coalesce(EXCLUDED.isexpansion, boardgames.isexpansion)
     RETURNING id INTO result_id;
 
     RETURN 'Boardgame ID: ' || result_id::TEXT;
@@ -210,7 +216,7 @@ EXCEPTION
 END;
 $$;
 
-alter function upsert_boardgame(integer, varchar, integer, double precision, boolean, boolean, boolean, boolean, boolean, boolean, boolean, boolean, integer, integer, integer, integer, integer) owner to postgres;
+alter function upsert_boardgame(integer, varchar, integer, double precision, boolean, boolean, boolean, boolean, boolean, boolean, boolean, boolean, integer, integer, integer, integer, integer, double precision, boolean) owner to postgres;
 
 create function upsert_user(_name text, _discorduser bigint, _bgguser text, _isenabled boolean) returns text
     language plpgsql

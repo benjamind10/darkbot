@@ -273,6 +273,8 @@ def parse_bgg_collection(xml_data: str) -> list[dict[str, object]]:
         status = item.find("status")
         stats = item.find("stats")
         rating = stats.find("rating") if stats is not None else None
+        bayes = rating.find("bayesaverage") if rating is not None else None
+        bggrating = safe_convert(bayes.get("value") if bayes is not None else None, 0.0, float)
         name = "Unknown"
         if name_element is not None:
             name = name_element.attrib.get("value") or name_element.text or name
@@ -299,6 +301,7 @@ def parse_bgg_collection(xml_data: str) -> list[dict[str, object]]:
                 "minplaytime": safe_convert(stats.get("minplaytime") if stats is not None else None, 0),
                 "maxplaytime": safe_convert(stats.get("maxplaytime") if stats is not None else None, 0),
                 "numplays": safe_convert(item.findtext("numplays", default="0"), 0),
+                "bggrating": bggrating or None,
             }
         )
 
@@ -314,6 +317,7 @@ async def fetch_bgg_collection(
     backoff: float = 2.0,
     api_token: str | None = None,
     queued_attempts: int | None = None,
+    subtype: str = "boardgame",
 ):
     """Fetch a user's BGG collection with retries for transient errors and
     improved logging for diagnostics.
@@ -341,7 +345,7 @@ async def fetch_bgg_collection(
         try:
             headers = add_bgg_auth_header({"User-Agent": BGG_USER_AGENT}, api_token)
 
-            params = {"username": username, "stats": 1, "subtype": "boardgame"}
+            params = {"username": username, "stats": 1, "subtype": subtype}
 
             if cookie_value:
                 headers["Cookie"] = cookie_value
@@ -482,6 +486,42 @@ async def fetch_bgg_collection(
     return (None, last_status)
 
 
+async def flag_expansions(
+    session: aiohttp.ClientSession,
+    logger,
+    username: str,
+    games: list[dict],
+    cookie_value: str | None = None,
+    api_token: str | None = None,
+) -> None:
+    """Set ``isexpansion`` on each game; left None (unknown) when BGG doesn't answer.
+
+    BGG labels expansions as plain board games in a collection, so telling them
+    apart takes a second request for the user's expansions.
+    """
+    xml_data, status = await fetch_bgg_collection(
+        username,
+        logger,
+        session,
+        cookie_value=cookie_value,
+        api_token=api_token,
+        queued_attempts=QUEUED_ATTEMPTS,
+        subtype="boardgameexpansion",
+    )
+    expansion_ids = None
+    if status == 200 and xml_data:
+        try:
+            root = ET.fromstring(xml_data)
+        except ET.ParseError:
+            root = None
+        if root is not None and root.tag == "items":
+            expansion_ids = {item.get("objectid") for item in root.findall("item")}
+    if expansion_ids is None:
+        logger.warning("Could not tell expansions apart for %s (status %s)", username, status)
+    for game in games:
+        game["isexpansion"] = None if expansion_ids is None else game["bggid"] in expansion_ids
+
+
 async def verify_bgg_username(
     session: aiohttp.ClientSession,
     logger,
@@ -581,7 +621,9 @@ async def upsert_boardgame(db_pool, logger, game_data):
                         CAST(%s AS INTEGER),
                         CAST(%s AS INTEGER),
                         CAST(%s AS INTEGER),
-                        CAST(%s AS INTEGER)
+                        CAST(%s AS INTEGER),
+                        CAST(%s AS DOUBLE PRECISION),
+                        CAST(%s AS BOOLEAN)
                     );
                     """,
                     (
@@ -602,6 +644,8 @@ async def upsert_boardgame(db_pool, logger, game_data):
                         game_data["minplaytime"],
                         game_data["numplays"],
                         game_data["maxplaytime"],
+                        game_data.get("bggrating"),
+                        game_data.get("isexpansion"),
                     ),
                 )
         logger.info(
@@ -746,6 +790,11 @@ async def process_bgg_users(
                 summary["failed"] += 1
                 continue
 
+            if request_delay > 0:
+                await asyncio.sleep(request_delay)
+            await flag_expansions(
+                session, logger, bgguser, games, cookie_value=cookie_value, api_token=api_token
+            )
             await store_collection(db_pool, logger, user_id, games)
             summary["synced"] += 1
 

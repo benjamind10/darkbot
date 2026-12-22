@@ -23,8 +23,8 @@ All commands support both prefix (`!`) and slash (`/`) syntax.
 | `bglink <bgg_username>` | Link your own BGG account. BGG must confirm the name, and a name already linked to another member is refused. Your collection is stored straight away. |
 | `bgunlink` | Unlink your BGG account and delete your stored games. |
 | `bgowners <game>` | Who in the community owns a game whose name contains `<game>`. |
-| `bgplayable <players> [minutes]` | Owned games that support `<players>`, and with `[minutes]` only those whose longest play time fits. |
-| `eventgames <event_id>` | For a Discord scheduled event: counts the interested members (bots not counted), lists the games owned by interested linked members that support that head count with each owner, and names interested members who have no link. Server only. |
+| `bgplayable <players> [minutes]` | Owned games that support `<players>`, and with `[minutes]` only those whose longest play time fits. Shows the top 25: most owned first, then best BGG rating. Expansions are left out. |
+| `eventgames <event_id>` | For a Discord scheduled event: counts the interested members (bots not counted), lists the games owned by interested linked members that support that head count with each owner (top 25, ordered like `bgplayable`, no expansions), and names interested members who have no link. Server only. |
 | `bgsearch <query>` | Search BGG and show the best match (exact title first, then most rated) plus up to four other matches. Misspelled titles fall back to the closest names. |
 | `bginfo <bgg_id>` | Show BGG details for one game. |
 | `bggcollection <bgg_username>` | Show a BGG user's collection live from BGG. |
@@ -51,7 +51,7 @@ DarkBot calls three BGG XML API2 endpoints, always with the `BGG_API_TOKEN` bear
 |----------|---------|---------|
 | `https://boardgamegeek.com/xmlapi2/search` | `bgsearch` | `query=<text>&type=boardgame,boardgameexpansion` |
 | `https://boardgamegeek.com/xmlapi2/thing` | `bgsearch`, `bginfo` | `id=<bgg ids, up to 20>&stats=1` |
-| `https://boardgamegeek.com/xmlapi2/collection` | `bglink`, `bggcollection`, daily sync | `username=<name>&stats=1&subtype=boardgame` |
+| `https://boardgamegeek.com/xmlapi2/collection` | `bglink`, `bggcollection`, daily sync | `username=<name>&stats=1&subtype=boardgame`; `bglink` and the sync repeat it with `subtype=boardgameexpansion` to tell expansions apart |
 
 When a BGG session cookie is configured, `collection` requests also send it with `showprivate=1`
 so members with private collections can be synced. `search` and `thing` results are shown to the
@@ -67,7 +67,8 @@ username, whether their collection was private at the last sync, and whether the
 For each game in a linked member's collection (`boardgames` table): the BGG id, the name, the
 average rating, the collection status flags (owned, previously owned, for trade, want, want to
 play, want to buy, wishlist, preordered), the minimum and maximum player counts, the minimum and
-maximum play times, and the member's logged play count as reported in the collection.
+maximum play times, the member's logged play count as reported in the collection, the BGG rating
+(Bayesian average), and whether it is an expansion.
 
 `bgunlink` deletes the member's stored games and clears their BGG username.
 

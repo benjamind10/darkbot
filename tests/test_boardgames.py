@@ -205,6 +205,7 @@ def test_parse_bgg_collection_normal_item():
             "maxplayers": 5,
             "minplaytime": 120,
             "maxplaytime": 120,
+            "bggrating": None,
             "numplays": 17,
         }
     ]
@@ -238,6 +239,7 @@ def test_parse_bgg_collection_missing_optional_fields():
             "maxplayers": 0,
             "minplaytime": 0,
             "maxplaytime": 0,
+            "bggrating": None,
             "numplays": 0,
         }
     ]

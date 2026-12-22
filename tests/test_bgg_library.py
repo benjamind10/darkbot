@@ -229,9 +229,9 @@ async def test_linked_members_maps_by_discord_id(mock_db_pool):
 @pytest.mark.asyncio
 async def test_find_event_games_groups_and_passes_params(mock_db_pool):
     mock_db_pool.cursor.fetchall.return_value = [
-        (13, "Catan", 3, 4, "Alice"),
-        (13, "Catan", 3, 4, "Bob"),
-        (20, "Dixit", 3, 6, "Bob"),
+        (13, "Catan", 3, 4, "Alice", 2),
+        (13, "Catan", 3, 4, "Bob", 2),
+        (20, "Dixit", 3, 6, "Bob", 2),
     ]
     result = await find_event_games(mock_db_pool, [7, 8], 4)
     assert result == [
@@ -241,10 +241,18 @@ async def test_find_event_games_groups_and_passes_params(mock_db_pool):
             "minplayers": 3,
             "maxplayers": 4,
             "owners": ["Alice", "Bob"],
+            "total": 2,
         },
-        {"name": "Dixit", "bggid": 20, "minplayers": 3, "maxplayers": 6, "owners": ["Bob"]},
+        {
+            "name": "Dixit",
+            "bggid": 20,
+            "minplayers": 3,
+            "maxplayers": 6,
+            "owners": ["Bob"],
+            "total": 2,
+        },
     ]
-    assert _executed(mock_db_pool) == [(EVENT_GAMES_SQL, ([7, 8], 4, 4))]
+    assert _executed(mock_db_pool) == [(EVENT_GAMES_SQL, ([7, 8], 4, 4, 25))]
 
 
 def test_event_games_sql_restricts_to_given_owners():
@@ -297,6 +305,7 @@ async def test_eventgames_head_count_excludes_bots_and_names_unlinked(bot, send,
                 "minplayers": 3,
                 "maxplayers": 5,
                 "owners": ["Linked1"],
+                "total": 1,
             }
         ]
     )
@@ -380,14 +389,14 @@ async def test_eventgames_only_lists_games_of_interested_owners(bot, send):
     event = _Event([_user(1, "Ann"), _user(2, "Ben")])
     bot.db_pool.cursor.fetchall.side_effect = [
         [(1, 11, "Ann", "annbgg")],
-        [(13, "Catan", 2, 4, "Ann")],
+        [(13, "Catan", 2, 4, "Ann", 1)],
     ]
     cog = _cog(bot)
 
     await cog.event_games.callback(cog, _ctx(_guild(event)), "123")
 
     executed = _executed(bot.db_pool)
-    assert executed[1] == (EVENT_GAMES_SQL, ([11], 2, 2))
+    assert executed[1] == (EVENT_GAMES_SQL, ([11], 2, 2, 25))
     text = _sent_text(send)
     assert "Catan" in text and "Ann" in text
     assert "Ben" in text
@@ -428,6 +437,36 @@ async def test_eventgames_refuses_direct_messages():
     with pytest.raises(commands.NoPrivateMessage):
         for check in BoardGames.event_games.checks:
             check(ctx)
+
+
+@pytest.mark.asyncio
+async def test_eventgames_busy_event_fits_one_message(bot, send, monkeypatch):
+    """25 games of 900 and 40 unlinked members must not flood the channel."""
+    users = [_user(i, f"Member{i:02}") for i in range(1, 51)]
+    linked = {i: {"id": i, "name": f"Member{i:02}", "bgguser": "b"} for i in range(1, 11)}
+    games = [
+        {
+            "name": f"A Fairly Long Board Game Title {i:02}",
+            "bggid": 100000 + i,
+            "minplayers": 1,
+            "maxplayers": 99,
+            "owners": ["Member01", "Member02", "Member03"],
+            "total": 900,
+        }
+        for i in range(25)
+    ]
+    monkeypatch.setattr("bot.cogs.BoardGames.linked_members", AsyncMock(return_value=linked))
+    monkeypatch.setattr("bot.cogs.BoardGames.find_event_games", AsyncMock(return_value=games))
+    cog = _cog(bot)
+
+    await cog.event_games.callback(cog, _ctx(_guild(_Event(users))), "123")
+
+    embeds = _embeds(send)
+    assert len(embeds) == 1
+    assert len(embeds[0].description) <= 4096
+    assert "showing 25 of 900" in embeds[0].description
+    assert "Member25 and 25 more" in embeds[0].description
+    assert "Member26" not in embeds[0].description
 
 
 # Chatgpt isolation

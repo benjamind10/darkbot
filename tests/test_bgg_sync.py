@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from utils.boardgames import (
     BGGAuthError,
+    flag_expansions,
     process_bgg_users,
     prune_user_boardgames,
     store_collection,
@@ -124,13 +125,14 @@ async def test_prune_calls_the_sql_function_and_returns_the_count(mock_db_pool):
 
 
 @pytest.mark.asyncio
-async def test_upsert_passes_maxplaytime_as_the_17th_parameter(mock_db_pool):
-    await upsert_boardgame(mock_db_pool, LOG, {"userid": 7, **_game("1")})
+async def test_upsert_passes_playtime_rating_and_expansion_last(mock_db_pool):
+    await upsert_boardgame(
+        mock_db_pool, LOG, {"userid": 7, **_game("1"), "bggrating": 7.5, "isexpansion": True}
+    )
 
     sql, params = mock_db_pool.cursor.execute.await_args.args
-    assert len(params) == 17
-    assert params[15] == 0 and params[16] == 60
-    assert sql.count("%s") == 17
+    assert params[15:] == (0, 60, 7.5, True)
+    assert len(params) == sql.count("%s") == 19
 
 
 @pytest.mark.asyncio
@@ -168,7 +170,7 @@ async def test_one_users_5xx_does_not_stop_the_next_user_being_pruned(
     mock_db_pool, spies, monkeypatch
 ):
     _users(mock_db_pool, (1, "UserA"), (2, "UserB"))
-    fetch = AsyncMock(side_effect=[(None, 503), (_items(1, 2, 3), 200)])
+    fetch = AsyncMock(side_effect=[(None, 503), (_items(1, 2, 3), 200), (_items(3), 200)])
     monkeypatch.setattr("utils.boardgames.fetch_bgg_collection", fetch)
 
     summary = await _sync(mock_db_pool)
@@ -305,3 +307,41 @@ async def test_cog_unload_cancels_the_loop(bot, monkeypatch):
     await cog.cog_unload()
 
     cancel.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fetched", "expected"),
+    [
+        ((_items(2), 200), [False, True]),
+        (('<items totalitems="0"/>', 200), [False, False]),
+        ((None, 202), [None, None]),
+        ((None, 429), [None, None]),
+        (("<errors><error><message>x</message></error></errors>", 200), [None, None]),
+        (("not xml", 200), [None, None]),
+    ],
+)
+async def test_flag_expansions_marks_unknown_unless_bgg_answered(monkeypatch, fetched, expected):
+    fetch = AsyncMock(return_value=fetched)
+    monkeypatch.setattr("utils.boardgames.fetch_bgg_collection", fetch)
+    games = [_game("1"), _game("2")]
+
+    await flag_expansions(MagicMock(), LOG, "UserA", games, api_token=TOKEN)
+
+    assert [g["isexpansion"] for g in games] == expected
+    assert fetch.await_args.kwargs["subtype"] == "boardgameexpansion"
+
+
+@pytest.mark.asyncio
+async def test_sync_still_stores_games_when_the_expansion_lookup_fails(
+    mock_db_pool, spies, monkeypatch
+):
+    _users(mock_db_pool, (1, "UserA"))
+    fetch = AsyncMock(side_effect=[(_items(1, 2), 200), (None, 503)])
+    monkeypatch.setattr("utils.boardgames.fetch_bgg_collection", fetch)
+
+    summary = await _sync(mock_db_pool)
+
+    assert summary["synced"] == 1
+    assert [c.args[2]["isexpansion"] for c in spies.upsert.await_args_list] == [None, None]
+    spies.prune.assert_awaited_once_with(mock_db_pool, LOG, 1, [1, 2])
