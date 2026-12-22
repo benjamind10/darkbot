@@ -56,7 +56,7 @@ Reusable bot, DB pool, Redis, and aiohttp/aioresponses fixtures live in `tests/c
 | Events | `Events.py` | Guild event creation, RSVP tracking |
 | Information | `Information.py` | Bot stats, ping, uptime, help, whois |
 | Utility | `Utility.py` | Crypto, weather, translation, polls, reminders |
-| BoardGames | `BoardGames.py` | BoardGameGeek search and collection |
+| BoardGames | `BoardGames.py` | BoardGameGeek search and collection, member BGG links, daily library sync, library commands (`bgowners`, `bgplayable`, `eventgames`; queries in `utils/library.py`) |
 | Chatgpt | `Chatgpt.py` | OpenAI chat integration |
 | Database | `Database.py` | User management, SQL execution |
 | Mtg | `Mtg.py` | Magic: The Gathering card lookup |
@@ -84,6 +84,8 @@ Three SQL files must be applied to PostgreSQL:
 - `darkbot.sql` - Core bot tables
 - `events_schema.sql` - Events and RSVPs
 - `modlog_schema.sql` - Guild config, moderation logs, message cache
+
+Schema changes for an existing database ship as idempotent files in `migrations/`, applied by hand before restarting: `docker compose exec -T db psql -U postgres -d darkbot < migrations/<file>.sql`. `darkbot.sql` carries the same change for fresh installs.
 
 ### Event System
 
@@ -116,4 +118,5 @@ See `docs/` for detailed guides:
 - `docs/music.md` - Music system and Lavalink setup
 - `docs/modlog.md` - Moderation logging system
 - `docs/events.md` - Events and RSVP system
+- `docs/boardgames.md` - Community board game library, BGG endpoints and data used
 - `docs/testing.md` - Testing guide

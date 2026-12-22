@@ -65,7 +65,13 @@ async def _check_user_and_mark(
     status = None
     try:
         body, status = await fetch_bgg_collection(
-            bgguser, LOG, session, cookie_value=cookie_value, max_attempts=1, api_token=api_token
+            bgguser,
+            LOG,
+            session,
+            cookie_value=cookie_value,
+            max_attempts=1,
+            api_token=api_token,
+            queued_attempts=1,
         )
     except Exception as e:
         LOG.exception("Unhandled error fetching for %s: %s", bgguser, e)

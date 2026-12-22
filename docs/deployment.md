@@ -82,6 +82,10 @@ INFO | Synced XX slash command(s) to Discord
 ```bash
 git pull origin main
 
+# Apply migrations (idempotent; safe to re-run) before restarting
+docker compose exec -T db psql -U postgres -d darkbot < migrations/2026-12-22_bgg_library.sql
+docker compose exec -T db psql -U postgres -d darkbot < migrations/2026-12-22_bgg_rating_expansion.sql
+
 # Code-only changes: ./bot is bind-mounted, so a restart picks them up
 docker compose restart python-app
 

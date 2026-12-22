@@ -5,19 +5,25 @@ BoardGames Cog
 Handles board game related commands, including integration with BoardGameGeek (BGG).
 """
 
+import asyncio
+import datetime
+
 import discord
-from discord.ext import commands
-from utils.discord_context import defer_if_interaction, send_for_context
+from discord.ext import commands, tasks
 from utils import boardgames as bg_utils
+from utils.bgg_search import find_bgg_games
+from utils.discord_context import defer_if_interaction, send_for_context
+from utils.library import find_event_games, find_owners, find_playable, linked_members
 
 
 class BoardGames(commands.Cog):
     API2_BASE_URL = bg_utils.API2_BASE_URL
-    HTML_BASE_URL = bg_utils.HTML_BASE_URL
 
     def __init__(self, bot):
         self.bot = bot
         self.redis = bot.redis_manager
+        self._sync_lock = asyncio.Lock()
+        self._library_write_lock = asyncio.Lock()
 
     MISSING_TOKEN_MESSAGE = (
         "BoardGameGeek lookups are unavailable: the bot's BGG API token is not configured."
@@ -29,6 +35,33 @@ class BoardGames(commands.Cog):
                 "BoardGames | BGG_API_TOKEN is not set; BGG commands will refuse to run. "
                 "Register an app at https://boardgamegeek.com/applications."
             )
+            return
+        self.daily_library_sync.start()
+
+    async def cog_unload(self):
+        self.daily_library_sync.cancel()
+
+    @tasks.loop(time=datetime.time(hour=9, minute=0, tzinfo=datetime.UTC))
+    async def daily_library_sync(self):
+        try:
+            async with self._sync_lock:
+                summary = await bg_utils.process_bgg_users(
+                    self.bot.db_pool,
+                    self.bot.http_session,
+                    self.bot.logger,
+                    cookie_value=self.bot.config.services.bgg_cookie,
+                    api_token=self._bgg_api_token(),
+                    write_lock=self._library_write_lock,
+                )
+            self.bot.logger.info("Daily BGG library sync completed: %s", summary)
+        except bg_utils.BGGAuthError as e:
+            self.bot.logger.error("Daily BGG library sync aborted, no users were changed: %s", e)
+        except Exception as e:
+            self.bot.logger.exception("Daily BGG library sync failed: %s", e)
+
+    @daily_library_sync.before_loop
+    async def _before_daily_library_sync(self):
+        await self.bot.wait_until_ready()
 
     def _bgg_api_token(self):
         return getattr(self.bot.config.services, "bgg_api_token", None)
@@ -41,7 +74,7 @@ class BoardGames(commands.Cog):
         return False
 
     def _build_bgg_info_embed(self, game):
-        return discord.Embed(
+        embed = discord.Embed(
             color=self.bot.embed_color,
             title=f"**{game['name']}**",
             description=(
@@ -53,11 +86,14 @@ class BoardGames(commands.Cog):
                 f"**Average Rating:** {game['avg_rating']}"
             ),
         )
+        embed.set_footer(text=bg_utils.BGG_CREDIT_FOOTER)
+        return embed
 
-    def _build_bgg_search_results_embed(self, search_query, games):
+    def _build_bgg_search_results_embed(self, search_query, games, description=None):
         embed = discord.Embed(
             color=self.bot.embed_color,
             title=f"Top 5 search results for '{search_query}'",
+            description=description,
         )
         for game in games:
             embed.add_field(
@@ -65,6 +101,7 @@ class BoardGames(commands.Cog):
                 value=f"ID: {game['bggid']}",
                 inline=False,
             )
+        embed.set_footer(text=bg_utils.BGG_CREDIT_FOOTER)
         return embed
 
     async def _send_bgg_info_result(self, ctx, game, status, game_id):
@@ -88,7 +125,10 @@ class BoardGames(commands.Cog):
         await send_for_context(ctx, f"Failed to retrieve game info from BGG.")
         self.bot.logger.error("BGG info fetch failed for %s, status: %s", game_id, status)
 
-    async def _send_paginated_embeds(self, ctx, games, title, color):
+    # Library lists are capped at 25 games, so give them room to fit one message (Discord allows 4096).
+    LIBRARY_PAGE = {"max_lines": 40, "max_length": 3900}
+
+    async def _send_paginated_embeds(self, ctx, games, title, color, max_lines=25, max_length=2048):
         """
         Helper function to send a paginated embed message list to Discord.
 
@@ -97,19 +137,15 @@ class BoardGames(commands.Cog):
             games (List[str]): List of game description strings.
             title (str): Embed title.
             color (discord.Color): Embed color.
+            max_lines (int): Most lines per page.
+            max_length (int): Most characters per page, not counting line breaks.
         """
-        EMBED_MAX_DESC_LENGTH = 2048
-        EMBED_MAX_FIELDS = 25
-
         pages = []
         current_page = []
         current_length = 0
 
         for game in games:
-            if (
-                current_length + len(game) > EMBED_MAX_DESC_LENGTH
-                or len(current_page) >= EMBED_MAX_FIELDS
-            ):
+            if current_length + len(game) > max_length or len(current_page) >= max_lines:
                 pages.append(current_page)
                 current_page = []
                 current_length = 0
@@ -126,6 +162,7 @@ class BoardGames(commands.Cog):
                 description=description,
                 color=color,
             )
+            embed.set_footer(text=bg_utils.BGG_CREDIT_FOOTER)
             await send_for_context(ctx, embed=embed)
             self.bot.logger.info(f"Sent page {i + 1} of {len(pages)} for {title}")
 
@@ -147,7 +184,7 @@ class BoardGames(commands.Cog):
             return
 
         self.bot.logger.info(f"BGG search query: {search_query}")
-        games, source, status = await bg_utils.search_bgg_games(
+        games, details, status = await find_bgg_games(
             self.bot.http_session,
             search_query,
             self.bot.logger,
@@ -158,7 +195,11 @@ class BoardGames(commands.Cog):
         if not games:
             if status == 200:
                 await send_for_context(ctx, "No games found.")
-                self.bot.logger.warning("No results from BGG %s search", source or "unknown")
+                self.bot.logger.warning("No BGG results for: %s", search_query)
+            elif status == 429:
+                await send_for_context(
+                    ctx, "BoardGameGeek is limiting requests right now. Try again in a minute."
+                )
             else:
                 await send_for_context(ctx, "Failed to retrieve search results from BGG.")
             return
@@ -169,19 +210,25 @@ class BoardGames(commands.Cog):
             top_game["bggid"],
             top_game["name"],
         )
-        game, game_status = await bg_utils.fetch_bgg_thing(
-            self.bot.http_session,
-            top_game["bggid"],
-            self.bot.logger,
-            cookie_value=self.bot.config.services.bgg_cookie,
-                api_token=self._bgg_api_token(),
-        )
-        if game is not None and game_status == 200:
-            await send_for_context(ctx, embed=self._build_bgg_info_embed(game))
+        game = details.get(top_game["bggid"])
+        if game is not None:
+            embed = self._build_bgg_info_embed(game)
+            others = [details.get(g["bggid"], g) for g in games[1:]]
+            if others:
+                embed.add_field(
+                    name="Other matches (use /bginfo with the ID)",
+                    value="\n".join(
+                        f"{o['name'][:150]} ({o['yearpublished']}) - ID {o['bggid']}"
+                        for o in others
+                    ),
+                    inline=False,
+                )
+            await send_for_context(ctx, embed=embed)
             return
 
-        embed = self._build_bgg_search_results_embed(search_query, games)
-        embed.set_footer(text="Could not fetch details for the top result.")
+        embed = self._build_bgg_search_results_embed(
+            search_query, games, description="Could not fetch details for the top result."
+        )
         await send_for_context(ctx, embed=embed)
 
     @commands.hybrid_command(
@@ -206,8 +253,7 @@ class BoardGames(commands.Cog):
             self.bot.http_session,
             game_id,
             self.bot.logger,
-            cookie_value=self.bot.config.services.bgg_cookie,
-                api_token=self._bgg_api_token(),
+            api_token=self._bgg_api_token(),
         )
         if game is None and status == 200:
             await send_for_context(ctx, "Game not found.")
@@ -242,10 +288,23 @@ class BoardGames(commands.Cog):
                 self.bot.http_session,
                 cookie_value=self.bot.config.services.bgg_cookie,
                 api_token=self._bgg_api_token(),
+                queued_attempts=bg_utils.QUEUED_ATTEMPTS,
             )
 
-            if status == 200 and xml_data:
+            bgg_error = bg_utils.parse_bgg_error(xml_data) if status == 200 and xml_data else None
+            if bgg_error == "Invalid username specified":
+                await send_for_context(ctx, f"BGG has no user named {username}.")
+                self.bot.logger.warning(f"BGG has no user named {username}")
+            elif bgg_error:
+                await send_for_context(ctx, f"BGG returned an error: {bgg_error}")
+                self.bot.logger.warning(f"BGG collection error for {username}: {bgg_error}")
+            elif status == 200 and xml_data:
                 games = bg_utils.parse_bgg_collection(xml_data)
+                if not games:
+                    await send_for_context(ctx, f"{username}'s collection has no board games.")
+                    self.bot.logger.info(f"BGG collection for {username} is empty")
+                    return
+
                 formatted_games = []
                 for item in games:
                     min_players = item.get("minplayers", "N/A")
@@ -278,6 +337,316 @@ class BoardGames(commands.Cog):
             await send_for_context(ctx, "An error occurred during fetch.")
 
     @commands.hybrid_command(
+        name="bglink", help="Link your own BGG account. Example: !bglink MyBggName"
+    )
+    async def bgg_link(self, ctx, bgg_username: str):
+        """
+        Links the caller's Discord account to a BGG username after BGG confirms it.
+
+        Args:
+            ctx (commands.Context): The command context.
+            bgg_username (str): The BGG username to link.
+        """
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await defer_if_interaction(ctx)
+
+        if not await self._ensure_bgg_token(ctx):
+            return
+
+        discord_id = ctx.author.id
+        bgg_username = bgg_username.strip()
+        try:
+            if await bg_utils.bgg_name_linked_to_other(
+                self.bot.db_pool, self.bot.logger, discord_id, bgg_username
+            ):
+                await send_for_context(
+                    ctx, f"The BGG name {bgg_username} is already linked to another member."
+                )
+                return
+
+            outcome, games = await bg_utils.verify_bgg_username(
+                self.bot.http_session,
+                self.bot.logger,
+                bgg_username,
+                cookie_value=self.bot.config.services.bgg_cookie,
+                api_token=self._bgg_api_token(),
+            )
+        except Exception as e:
+            self.bot.logger.exception(f"Error preparing BGG link for {bgg_username}: {e}")
+            await send_for_context(ctx, "Failed to link your BGG account.")
+            return
+
+        if outcome == "unknown":
+            await send_for_context(ctx, f"BGG has no user named {bgg_username}.")
+            return
+        if outcome == "denied":
+            await send_for_context(
+                ctx,
+                f"BGG denied access to {bgg_username}'s collection. The collection may be private, or the bot's BGG API token may be invalid.",
+            )
+            return
+        if outcome == "pending":
+            await send_for_context(
+                ctx,
+                f"BGG is still preparing {bgg_username}'s collection. Try again in a minute.",
+            )
+            return
+        if outcome != "ok" or games is None:
+            await send_for_context(ctx, "Failed to verify your BGG account with BGG.")
+            return
+
+        if games:
+            await bg_utils.flag_expansions(
+                self.bot.http_session,
+                self.bot.logger,
+                bgg_username,
+                games,
+                cookie_value=self.bot.config.services.bgg_cookie,
+                api_token=self._bgg_api_token(),
+            )
+
+        async with self._library_write_lock:
+            try:
+                user_id = await bg_utils.link_bgg_user(
+                    self.bot.db_pool,
+                    self.bot.logger,
+                    discord_id,
+                    ctx.author.display_name,
+                    bgg_username,
+                )
+            except Exception:
+                await send_for_context(ctx, "Failed to link your BGG account.")
+                return
+
+            try:
+                result = await bg_utils.store_collection(
+                    self.bot.db_pool, self.bot.logger, user_id, games
+                )
+            except Exception as e:
+                self.bot.logger.exception(f"Error storing collection for {bgg_username}: {e}")
+                await send_for_context(
+                    ctx,
+                    f"Linked {bgg_username}, but syncing the collection failed. It will sync at the next daily update.",
+                )
+                return
+
+        await send_for_context(ctx, f"Linked {bgg_username} - {result['upserted']} games synced.")
+
+    @commands.hybrid_command(
+        name="bgunlink", help="Unlink your BGG account and remove your stored library."
+    )
+    async def bgg_unlink(self, ctx):
+        """
+        Removes the caller's BGG link and stored library rows.
+
+        Args:
+            ctx (commands.Context): The command context.
+        """
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await defer_if_interaction(ctx)
+
+        try:
+            async with self._library_write_lock:
+                changed = await bg_utils.unlink_bgg_user(
+                    self.bot.db_pool, self.bot.logger, ctx.author.id
+                )
+        except Exception:
+            await send_for_context(ctx, "Failed to unlink your BGG account.")
+            return
+
+        if not changed:
+            await send_for_context(ctx, "You have no BGG account linked.")
+            return
+        await send_for_context(ctx, "Unlinked your BGG account and removed your stored games.")
+
+    MAX_UNLINKED_NAMES = 15
+    LIBRARY_ERROR_MESSAGE = "Failed to read the community library. Try again later."
+
+    @staticmethod
+    def _shown_of(shown: int, total: int) -> str:
+        return f" (showing {shown} of {total})" if total > shown else ""
+
+    @staticmethod
+    def _owners_line(game) -> str:
+        return f"**{game['name']}** (ID {game['bggid']}): {', '.join(game['owners'])}"
+
+    @commands.hybrid_command(
+        name="bgowners",
+        help="Find who in the community owns a game. Example: !bgowners Catan",
+    )
+    async def bg_owners(self, ctx, *, game: str):
+        """
+        Lists the linked members who own games matching a name.
+
+        Args:
+            ctx (commands.Context): The command context.
+            game (str): Part of the game's name.
+        """
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await defer_if_interaction(ctx)
+
+        try:
+            games = await find_owners(self.bot.db_pool, game)
+        except Exception as e:
+            self.bot.logger.exception(f"Error finding owners of {game}: {e}")
+            await send_for_context(ctx, self.LIBRARY_ERROR_MESSAGE)
+            return
+
+        if not games:
+            await send_for_context(ctx, f"Nobody in the community owns a game matching '{game}'.")
+            return
+
+        title = f"Who owns '{game}'{self._shown_of(len(games), games[0]['total'])}"
+        lines = [self._owners_line(g) for g in games]
+        await self._send_paginated_embeds(
+            ctx, lines, title, self.bot.embed_color, **self.LIBRARY_PAGE
+        )
+
+    @commands.hybrid_command(
+        name="bgplayable",
+        help="List community games for N players, optionally within M minutes. Example: !bgplayable 4 60",
+    )
+    async def bg_playable(self, ctx, players: int, minutes: int | None = None):
+        """
+        Lists owned games that support the player count and fit the play time.
+
+        Args:
+            ctx (commands.Context): The command context.
+            players (int): Number of players.
+            minutes (int | None): Longest play time in minutes.
+        """
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await defer_if_interaction(ctx)
+
+        if players < 1 or (minutes is not None and minutes < 1):
+            await send_for_context(ctx, "Players and minutes must be at least 1.")
+            return
+
+        try:
+            games = await find_playable(self.bot.db_pool, players, minutes)
+        except Exception as e:
+            self.bot.logger.exception(f"Error finding games for {players} players: {e}")
+            await send_for_context(ctx, self.LIBRARY_ERROR_MESSAGE)
+            return
+
+        within = f" within {minutes} minutes" if minutes is not None else ""
+        if not games:
+            message = f"No game in the community library fits {players} players{within}."
+            if minutes is not None:
+                message += " Games with no known play time are not included."
+            await send_for_context(ctx, message)
+            return
+
+        lines = []
+        unknown = games[0]["unknown_playtime"]
+        if unknown:
+            lines.append(
+                f"*{unknown} games with no known play time are not included "
+                "(play times fill in at the next daily sync).*"
+            )
+        for g in games:
+            playtime = f", {g['maxplaytime']} min" if g["maxplaytime"] is not None else ""
+            lines.append(
+                f"**{g['name']}** ({g['minplayers']}-{g['maxplayers']} players{playtime}): "
+                f"{', '.join(g['owners'])}"
+            )
+        title = (
+            f"Games for {players} players{within}{self._shown_of(len(games), games[0]['total'])}"
+        )
+        await self._send_paginated_embeds(
+            ctx, lines, title, self.bot.embed_color, **self.LIBRARY_PAGE
+        )
+
+    @staticmethod
+    async def _interested_users(event) -> list:
+        """Every interested user, once each.
+
+        discord.py's own paging assumes newest-first pages, but Discord sends the
+        lowest ids first, so past 100 users it repeats people and misses others.
+        """
+        users = {}
+        after = 0
+        while True:
+            page = [u async for u in event.users(limit=100, after=discord.Object(id=after))]
+            users.update((u.id, u) for u in page)
+            last = max((u.id for u in page), default=0)
+            if len(page) < 100 or last <= after:
+                return list(users.values())
+            after = last
+
+    @commands.hybrid_command(
+        name="eventgames",
+        help="List community games for an event's interested members. Example: !eventgames 12345",
+    )
+    @commands.guild_only()
+    async def event_games(self, ctx, event_id: str):
+        """
+        Lists games owned by a scheduled event's interested members that fit their head count.
+
+        Args:
+            ctx (commands.Context): The command context.
+            event_id (str): The Discord scheduled event ID.
+        """
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await defer_if_interaction(ctx)
+
+        try:
+            event = await ctx.guild.fetch_scheduled_event(int(event_id))
+        except (ValueError, discord.NotFound):
+            await send_for_context(ctx, f"❌ Event with ID `{event_id}` not found.")
+            return
+        except discord.HTTPException as e:
+            self.bot.logger.warning("Could not read event %s: %s", event_id, e)
+            await send_for_context(ctx, "I couldn't read that event. Check that I can see it.")
+            return
+
+        try:
+            members = [user for user in await self._interested_users(event) if not user.bot]
+        except Exception as e:
+            self.bot.logger.exception(f"Error fetching interested users for {event_id}: {e}")
+            await send_for_context(ctx, "Failed to fetch the event's interested users.")
+            return
+
+        if not members:
+            await send_for_context(ctx, f"Nobody is interested in {event.name} yet.")
+            return
+
+        head_count = len(members)
+        try:
+            linked = await linked_members(self.bot.db_pool, [m.id for m in members])
+            games = []
+            if linked:
+                games = await find_event_games(
+                    self.bot.db_pool, [row["id"] for row in linked.values()], head_count
+                )
+        except Exception as e:
+            self.bot.logger.exception(f"Error finding games for event {event_id}: {e}")
+            await send_for_context(ctx, self.LIBRARY_ERROR_MESSAGE)
+            return
+
+        lines = [f"**{head_count} interested** (bots not counted)"]
+        if not linked:
+            lines.append("There are no linked members yet among them.")
+        elif not games:
+            lines.append(f"No game owned by the interested members fits {head_count} players.")
+        else:
+            shown = self._shown_of(len(games), games[0]["total"])
+            lines.append(f"Games that fit, most owned first{shown}:")
+            lines.extend(self._owners_line(g) for g in games)
+
+        unlinked = [m.display_name for m in members if m.id not in linked]
+        if unlinked:
+            names = ", ".join(unlinked[: self.MAX_UNLINKED_NAMES])
+            more = len(unlinked) - self.MAX_UNLINKED_NAMES
+            if more > 0:
+                names += f" and {more} more"
+            lines.append(f"**Interested without a BGG link:** {names}. Use /bglink to add yours.")
+
+        await self._send_paginated_embeds(
+            ctx, lines, f"Games for {event.name}", self.bot.embed_color, **self.LIBRARY_PAGE
+        )
+
+    @commands.hybrid_command(
         name="manualbggupdate", help="Trigger manual BGG update for all users (owner only)."
     )
     @commands.is_owner()
@@ -288,15 +657,23 @@ class BoardGames(commands.Cog):
         if not await self._ensure_bgg_token(ctx):
             return
 
-        await send_for_context(ctx, "Starting manual update of BGG collections. Please wait...")
+        if self._sync_lock.locked():
+            await send_for_context(ctx, "A BGG sync is already running.")
+            return
+
         try:
-            summary = await bg_utils.process_bgg_users(
-                self.bot.db_pool,
-                self.bot.http_session,
-                self.bot.logger,
-                cookie_value=self.bot.config.services.bgg_cookie,
-                api_token=self._bgg_api_token(),
-            )
+            async with self._sync_lock:
+                await send_for_context(
+                    ctx, "Starting manual update of BGG collections. Please wait..."
+                )
+                summary = await bg_utils.process_bgg_users(
+                    self.bot.db_pool,
+                    self.bot.http_session,
+                    self.bot.logger,
+                    cookie_value=self.bot.config.services.bgg_cookie,
+                    api_token=self._bgg_api_token(),
+                    write_lock=self._library_write_lock,
+                )
             await send_for_context(
                 ctx,
                 "BGG collections updated: {synced}/{users} synced, {marked_private} marked private, "
