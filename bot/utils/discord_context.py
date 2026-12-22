@@ -3,8 +3,10 @@ from __future__ import annotations
 import discord
 from discord.ext import commands
 
-
 EXPIRED_INTERACTION_ATTR = "_darkbot_interaction_expired"
+
+# Discord's code for an interaction token past its 15 minutes.
+INVALID_WEBHOOK_TOKEN = 50027
 
 
 async def defer_if_interaction(ctx: commands.Context, *, ephemeral: bool = False) -> bool:
@@ -81,7 +83,7 @@ async def _send_followup_or_fallback(ctx: commands.Context, *args, **kwargs):
         _log_interaction_warning(ctx, "Interaction expired before follow-up could be sent")
         return await _send_channel_fallback(ctx, *args, **kwargs)
     except discord.HTTPException as exc:
-        if exc.code in {10062, 40060}:
+        if exc.code in {10062, 40060, INVALID_WEBHOOK_TOKEN}:
             _log_interaction_warning(ctx, "Falling back to channel send after interaction response failure")
             return await _send_channel_fallback(ctx, *args, **kwargs)
         raise

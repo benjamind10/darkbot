@@ -28,6 +28,15 @@ def _detail(bggid, name, rated):
         "users_rated": str(rated),
         "avg_rating": "7.00",
         "best_count": "4",
+        "minplayers": 2,
+        "maxplayers": 4,
+        "minplaytime": 30,
+        "maxplaytime": 60,
+        "weight": 2.5,
+        "categories": [],
+        "mechanics": [],
+        "image": "https://cf.geekdo-images.com/cover.jpg",
+        "thumbnail": None,
     }
 
 
@@ -192,6 +201,9 @@ async def test_bgsearch_shows_best_match_and_others(bot, bgg, monkeypatch):
 
     embed = send.await_args.kwargs["embed"]
     assert embed.title == "**Monopoly**"
+    assert embed.url == "https://boardgamegeek.com/boardgame/1406"
+    assert embed.image.url == "https://cf.geekdo-images.com/cover.jpg"
+    assert "**Complexity:** 2.50 / 5" in embed.description
     assert embed.fields[0].value == "Aero Monopoly (2000) - ID 2740"
     assert embed.footer.text == BGG_CREDIT_FOOTER
 

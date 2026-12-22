@@ -3,28 +3,26 @@ import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import pytest
 import aiohttp
+import pytest
 from aioresponses import CallbackResult
-
 from utils.boardgames import (
-    BASE_URL,
     API2_BASE_URL,
     BGG_API_HEADERS,
     BGG_CREDIT_FOOTER,
     BGG_USER_AGENT,
     QUEUED_ATTEMPTS,
-    BGGAuthError,
     SET_BGG_PRIVATE_SQL,
+    BGGAuthError,
     build_bgg_lookup_headers,
     fetch_bgg_collection,
     fetch_bgg_thing,
-    search_bgg_games,
+    parse_bgg_collection,
     parse_bgg_error,
     parse_bgg_search,
     parse_bgg_thing,
-    parse_bgg_collection,
     process_bgg_users,
+    search_bgg_games,
     set_bgg_private,
 )
 
@@ -284,6 +282,45 @@ async def test_bgg_collection_command_uses_api2_collection_xml(bot, mock_http_se
     assert embed.footer.text == BGG_CREDIT_FOOTER
 
 
+@pytest.mark.asyncio
+async def test_bgg_collection_of_500_games_is_one_message(bot, mock_http_session, monkeypatch):
+    from bot.cogs.BoardGames import BoardGames
+
+    bot.config.services.bgg_api_token = TEST_TOKEN
+    items = "".join(f"<item objectid='{i}'><name>G{i}</name></item>" for i in range(1, 501))
+    mock_http_session.mocked.get(
+        _collection_url("Collector"), status=200, body=f"<items>{items}</items>"
+    )
+    send = AsyncMock()
+    monkeypatch.setattr("bot.cogs.BoardGames.send_for_context", send)
+    cog = BoardGames(bot)
+
+    await cog.bgg_collection.callback(cog, SimpleNamespace(interaction=None), "Collector")
+
+    send.assert_awaited_once()
+    pages = send.await_args.kwargs["view"].embeds
+    assert send.await_args.kwargs["embed"] is pages[0]
+    assert pages[-1].title == f"Collector's BGG Collection (Page {len(pages)} of {len(pages)})"
+    shown = [line for page in pages for line in page.description.split("\n")]
+    assert len(shown) == 500
+
+
+@pytest.mark.parametrize(
+    ("status", "wishlisted"),
+    [
+        ('wishlist="1" wishlistpriority="1"', True),
+        ('wishlist="1" wishlistpriority="4"', True),
+        ('wishlist="1"', True),
+        ('wishlist="1" wishlistpriority="5"', False),
+        ('wishlist="0"', False),
+    ],
+)
+def test_parse_bgg_collection_leaves_dont_buy_this_off_the_wishlist(status, wishlisted):
+    xml = f'<items><item objectid="13"><name>Catan</name><status own="0" {status}/></item></items>'
+
+    assert parse_bgg_collection(xml)[0]["wishlist"] is wishlisted
+
+
 def test_parse_bgg_collection_malformed_xml():
     assert parse_bgg_collection("<items><item></items>") == []
 
@@ -333,6 +370,15 @@ def test_parse_bgg_thing_normalizes_api2_details():
         "users_rated": "12345",
         "avg_rating": "7.12",
         "best_count": "3",
+        "minplayers": None,
+        "maxplayers": None,
+        "minplaytime": None,
+        "maxplaytime": None,
+        "weight": None,
+        "categories": [],
+        "mechanics": [],
+        "image": None,
+        "thumbnail": None,
     }
 
 
@@ -601,6 +647,165 @@ async def test_boardgame_info_reports_friendly_failure_when_lookup_unavailable(b
 
     send.assert_awaited_once()
     assert "Failed to retrieve game info for 13" in send.await_args.args[1]
+
+
+# bggid, name, year, age, players, play time, weight, best count, raters, rating, categories,
+# mechanics, image, thumbnail
+CATAN_ROW = (
+    13, "CATAN", 1995, 10, 3, 4, 60, 120, 2.2811, "4", 130000, 7.09, ["Economic"],
+    ["Dice Rolling"], "https://cf.geekdo-images.com/catan.jpg", None,
+)
+BARE_ROW = (13, "Bare", *([None] * 10), [], [], None, None)
+
+
+@pytest.fixture
+def bginfo(bot, mock_http_session, monkeypatch):
+    """Run ``bginfo``; ``rows`` are the stored facts, and BGG answers with ``reply``."""
+    from bot.cogs.BoardGames import BoardGames
+
+    bot.config.services.bgg_api_token = TEST_TOKEN
+    send = AsyncMock()
+    monkeypatch.setattr("bot.cogs.BoardGames.send_for_context", send)
+    cog = BoardGames(bot)
+
+    async def _run(game_id, rows=(), **reply):
+        bot.db_pool.cursor.fetchall.return_value = list(rows)
+        if reply:
+            mock_http_session.mocked.get(
+                re.compile(rf"^{re.escape(API2_BASE_URL)}thing\?.*"), repeat=True, **reply
+            )
+        await cog.boardgame_info.callback(
+            cog, SimpleNamespace(interaction=None, command="bginfo"), game_id
+        )
+        send.assert_awaited_once()
+        return SimpleNamespace(
+            text=send.await_args.args[1] if len(send.await_args.args) > 1 else None,
+            embed=send.await_args.kwargs.get("embed"),
+            requests=_recorded_requests(mock_http_session.mocked),
+        )
+
+    return _run
+
+
+CATAN_REPLY = {
+    "status": 200,
+    "body": "<items><item id='13'><name type='primary' value='Catan'/></item></items>",
+}
+
+
+@pytest.mark.asyncio
+async def test_bginfo_answers_from_stored_facts_without_calling_bgg(bginfo):
+    result = await bginfo("13", rows=[CATAN_ROW], **CATAN_REPLY)
+
+    assert result.requests == []
+    assert result.embed.title == "**CATAN**"
+    assert result.embed.url == "https://boardgamegeek.com/boardgame/13"
+    assert result.embed.image.url == "https://cf.geekdo-images.com/catan.jpg"
+    assert result.embed.footer.text == BGG_CREDIT_FOOTER
+    assert result.embed.description.split("\n") == [
+        "**ID:** 13",
+        "**Published:** 1995",
+        "**Recommended Age:** 10+",
+        "**Players:** 3-4",
+        "**Best Player Count:** 4",
+        "**Play Time:** 60-120 min",
+        "**Complexity:** 2.28 / 5",
+        "**Users Rated:** 130000",
+        "**Average Rating:** 7.09",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_bginfo_card_drops_the_lines_of_missing_facts(bginfo):
+    result = await bginfo("13", rows=[BARE_ROW])
+
+    assert result.embed.description == "**ID:** 13"
+    assert result.embed.image.url is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("low", "high", "shown"), [(60, 60, "60"), (None, 60, "60"), (60, None, "60"), (30, 60, "30-60")]
+)
+async def test_bginfo_card_shows_ranges(bginfo, low, high, shown):
+    row = (*CATAN_ROW[:4], low, high, low, high, *CATAN_ROW[8:])
+
+    result = await bginfo("13", rows=[row])
+
+    assert f"**Players:** {shown}\n" in result.embed.description
+    assert f"**Play Time:** {shown} min\n" in result.embed.description
+
+
+@pytest.mark.asyncio
+async def test_bginfo_asks_bgg_once_when_nothing_is_stored(bginfo):
+    result = await bginfo("13", **CATAN_REPLY)
+
+    assert len(result.requests) == 1
+    assert result.embed.title == "**Catan**"
+
+
+@pytest.mark.asyncio
+async def test_bginfo_falls_back_to_bgg_when_the_database_read_fails(bot, bginfo):
+    bot.db_pool.connection.side_effect = RuntimeError("database down")
+
+    result = await bginfo("13", **CATAN_REPLY)
+
+    assert len(result.requests) == 1
+    assert result.embed.title == "**Catan**"
+
+
+@pytest.fixture
+def outdated_facts(bot):
+    """The game's stored facts are old and no longer refreshed."""
+
+    async def _execute(sql, params=()):
+        current_only = len(params) > 1 and params[1]
+        bot.db_pool.cursor.fetchall.return_value = [] if current_only else [CATAN_ROW]
+
+    bot.db_pool.cursor.execute.side_effect = _execute
+
+
+@pytest.mark.asyncio
+async def test_bginfo_asks_bgg_when_the_stored_facts_are_outdated(bginfo, outdated_facts):
+    result = await bginfo("13", **CATAN_REPLY)
+
+    assert len(result.requests) == 1
+    assert result.embed.title == "**Catan**"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply", [{"status": 500}, {"status": 200, "body": "<html/>"}, {"exception": TimeoutError()}]
+)
+async def test_bginfo_shows_outdated_facts_when_bgg_does_not_answer(bginfo, outdated_facts, reply):
+    result = await bginfo("13", **reply)
+
+    assert result.embed.title == "**CATAN**"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("game_id", ["abc", "-5", "1,2", "\u00b2"])
+async def test_bginfo_asks_for_a_numeric_id(bginfo, game_id):
+    result = await bginfo(game_id, **CATAN_REPLY)
+
+    assert "numeric" in result.text
+    assert result.requests == []
+
+
+@pytest.mark.asyncio
+async def test_bginfo_id_too_big_to_exist_is_not_found(bginfo):
+    result = await bginfo("99999999999", **CATAN_REPLY)
+
+    assert result.text == "Game not found."
+    assert result.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [aiohttp.ClientConnectionError("down"), TimeoutError()])
+async def test_bginfo_reports_a_network_error_kindly(bginfo, error):
+    result = await bginfo("13", exception=error)
+
+    assert result.text == "Failed to retrieve game info for 13."
 
 
 def test_build_bgg_lookup_headers_uses_public_api_headers():
@@ -899,10 +1104,13 @@ async def test_manual_bgg_update_reports_abort_and_changes_nothing(bot, monkeypa
         "bot.cogs.BoardGames.bg_utils.process_bgg_users",
         AsyncMock(side_effect=BGGAuthError("BGG rejected every request; check BGG_API_TOKEN.")),
     )
+    refresh = AsyncMock()
+    monkeypatch.setattr("bot.cogs.BoardGames.refresh_game_facts", refresh, raising=False)
 
     await cog.manual_bgg_update.callback(cog, ctx)
 
     assert "aborted, no users were changed" in send.await_args.args[1]
+    refresh.assert_not_awaited()
 
 
 def test_manual_bgg_update_is_owner_only():

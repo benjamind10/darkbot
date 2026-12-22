@@ -13,14 +13,27 @@ from utils.library import (
     LINKED_MEMBERS_SQL,
     OWNERS_SQL,
     PLAYABLE_SQL,
+    SUGGEST_TAGS_SQL,
+    PickFilters,
     find_event_games,
     find_owners,
     find_playable,
     linked_members,
+    suggest_tags,
 )
 
 LOGGER = logging.getLogger("tests.bgg_library")
 CHATGPT_COG = Path(__file__).resolve().parent.parent / "bot" / "cogs" / "Chatgpt.py"
+
+
+NO_FILTERS = {"max_weight": None, "best": False, "category": None, "mechanic": None}
+ALL_FILTERS = PickFilters(max_weight=2.5, best=True, category="100%", mechanic="dice")
+ALL_FILTER_PARAMS = {
+    "max_weight": 2.5,
+    "best": True,
+    "category": "%100\\%%",
+    "mechanic": "%dice%",
+}
 
 
 def _executed(pool):
@@ -136,8 +149,8 @@ async def test_bgowners_reports_limit(bot, send):
 @pytest.mark.asyncio
 async def test_find_playable_params_and_shape(mock_db_pool):
     mock_db_pool.cursor.fetchall.return_value = [
-        (5, "Azul", 2, 4, 45, "Alice", 1, 0),
-        (5, "Azul", 2, 4, 45, "Bob", 1, 0),
+        (5, "Azul", 2, 4, 45, "Alice", 1, 0, 0),
+        (5, "Azul", 2, 4, 45, "Bob", 1, 0, 0),
     ]
     result = await find_playable(mock_db_pool, 4)
     assert result == [
@@ -150,16 +163,61 @@ async def test_find_playable_params_and_shape(mock_db_pool):
             "owners": ["Alice", "Bob"],
             "total": 1,
             "unknown_playtime": 0,
+            "unknown_facts": 0,
         }
     ]
-    assert _executed(mock_db_pool) == [(PLAYABLE_SQL, (4, 4, None, None, None, 25))]
+    assert _executed(mock_db_pool) == [
+        (PLAYABLE_SQL, {"players": 4, "max_minutes": None, "limit": 25, **NO_FILTERS})
+    ]
 
 
 @pytest.mark.asyncio
 async def test_find_playable_passes_minutes(mock_db_pool):
     mock_db_pool.cursor.fetchall.return_value = []
     await find_playable(mock_db_pool, 4, 60, limit=10)
-    assert _executed(mock_db_pool) == [(PLAYABLE_SQL, (4, 4, 60, 60, 60, 10))]
+    assert _executed(mock_db_pool) == [
+        (PLAYABLE_SQL, {"players": 4, "max_minutes": 60, "limit": 10, **NO_FILTERS})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_find_playable_passes_filters_and_reports_both_unknown_counts(mock_db_pool):
+    mock_db_pool.cursor.fetchall.return_value = [(5, "Azul", 2, 4, 45, "Alice", 1, 2, 3)]
+    (game,) = await find_playable(mock_db_pool, 4, 60, filters=ALL_FILTERS)
+    assert (game["unknown_playtime"], game["unknown_facts"]) == (2, 3)
+    assert _executed(mock_db_pool) == [
+        (PLAYABLE_SQL, {"players": 4, "max_minutes": 60, "limit": 25, **ALL_FILTER_PARAMS})
+    ]
+
+
+@pytest.mark.parametrize(
+    ("sql", "count"), [(PLAYABLE_SQL, "players"), (EVENT_GAMES_SQL, "head_count")]
+)
+def test_filters_keep_games_without_a_facts_row_unknown(sql, count):
+    """NULL must reach the final test: only then is a game counted instead of dropped."""
+    sql = " ".join(sql.split())
+    assert "LEFT JOIN bgg_games b ON b.bggid = g.bggid" in sql
+    assert "%(max_weight)s::float8 IS NULL OR b.weight <= %(max_weight)s::float8" in sql
+    assert (
+        "%(category)s::text IS NULL OR CASE WHEN b.categories IS NOT NULL THEN EXISTS ( "
+        "SELECT 1 FROM unnest(b.categories) tag WHERE tag ILIKE %(category)s::text ) END"
+    ) in sql
+    assert (
+        "%(mechanic)s::text IS NULL OR CASE WHEN b.mechanics IS NOT NULL THEN EXISTS ( "
+        "SELECT 1 FROM unnest(b.mechanics) tag WHERE tag ILIKE %(mechanic)s::text ) END"
+    ) in sql
+    assert (
+        "NOT %(best)s::boolean OR CASE WHEN b.bestplayers LIKE '%%+' "
+        f"THEN rtrim(b.bestplayers, '+')::integer < %({count})s::integer "
+        f"ELSE b.bestplayers = %({count})s::text END"
+    ) in sql
+    assert "fits_facts IS NULL" in sql
+
+
+def test_unknown_playtime_and_unknown_facts_never_count_the_same_game():
+    sql = " ".join(PLAYABLE_SQL.split())
+    assert "WHERE fits_time IS NULL AND fits_facts IS NOT FALSE) AS unknown_playtime" in sql
+    assert "WHERE fits_time AND fits_facts IS NULL) AS unknown_facts" in sql
 
 
 def test_playable_sql_filters_player_range_and_playtime():
@@ -168,16 +226,16 @@ def test_playable_sql_filters_player_range_and_playtime():
     assert "u.bgguser IS NOT NULL" in sql
     assert "u.isenabled = TRUE" in sql
     assert "bg.maxplayers > 0" in sql
-    assert "bg.minplayers <= %s::integer AND bg.maxplayers >= %s::integer" in sql
-    assert "g.maxplaytime <= %s::integer" in sql
-    assert "maxplaytime IS NULL" in sql
+    assert "bg.minplayers <= %(players)s::integer" in sql
+    assert "bg.maxplayers >= %(players)s::integer" in sql
+    assert "g.maxplaytime <= %(max_minutes)s::integer" in sql
     assert "NULLIF(bg.maxplaytime, 0)" in sql
 
 
 @pytest.mark.asyncio
 async def test_bgplayable_notes_excluded_unknown_playtime(bot, send):
     cog = _cog(bot)
-    bot.db_pool.cursor.fetchall.return_value = [(5, "Azul", 2, 4, 45, "Alice", 1, 2)]
+    bot.db_pool.cursor.fetchall.return_value = [(5, "Azul", 2, 4, 45, "Alice", 1, 2, 0)]
     await cog.bg_playable.callback(cog, _ctx(), 4, 60)
     text = _sent_text(send)
     assert "Azul" in text
@@ -199,7 +257,7 @@ async def test_bgplayable_nothing_fits(bot, send):
 async def test_bgplayable_reports_limit(bot, send):
     cog = _cog(bot)
     bot.db_pool.cursor.fetchall.return_value = [
-        (i, f"Game {i:02}", 1, 4, 30, "Alice", 30, 0) for i in range(25)
+        (i, f"Game {i:02}", 1, 4, 30, "Alice", 30, 0, 0) for i in range(25)
     ]
     await cog.bg_playable.callback(cog, _ctx(), 4, None)
     assert "showing 25 of 30" in _sent_text(send)
@@ -229,9 +287,9 @@ async def test_linked_members_maps_by_discord_id(mock_db_pool):
 @pytest.mark.asyncio
 async def test_find_event_games_groups_and_passes_params(mock_db_pool):
     mock_db_pool.cursor.fetchall.return_value = [
-        (13, "Catan", 3, 4, "Alice", 2),
-        (13, "Catan", 3, 4, "Bob", 2),
-        (20, "Dixit", 3, 6, "Bob", 2),
+        (13, "Catan", 3, 4, "Alice", 2, 0),
+        (13, "Catan", 3, 4, "Bob", 2, 0),
+        (20, "Dixit", 3, 6, "Bob", 2, 0),
     ]
     result = await find_event_games(mock_db_pool, [7, 8], 4)
     assert result == [
@@ -242,6 +300,7 @@ async def test_find_event_games_groups_and_passes_params(mock_db_pool):
             "maxplayers": 4,
             "owners": ["Alice", "Bob"],
             "total": 2,
+            "unknown_facts": 0,
         },
         {
             "name": "Dixit",
@@ -250,16 +309,42 @@ async def test_find_event_games_groups_and_passes_params(mock_db_pool):
             "maxplayers": 6,
             "owners": ["Bob"],
             "total": 2,
+            "unknown_facts": 0,
         },
     ]
-    assert _executed(mock_db_pool) == [(EVENT_GAMES_SQL, ([7, 8], 4, 4, 25))]
+    assert _executed(mock_db_pool) == [
+        (EVENT_GAMES_SQL, {"user_ids": [7, 8], "head_count": 4, "limit": 25, **NO_FILTERS})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_find_event_games_passes_filters_and_reports_unknown_facts(mock_db_pool):
+    mock_db_pool.cursor.fetchall.return_value = [(13, "Catan", 3, 4, "Alice", 2, 6)]
+    (game,) = await find_event_games(mock_db_pool, [7], 4, filters=ALL_FILTERS)
+    assert (game["total"], game["unknown_facts"]) == (2, 6)
+    assert _executed(mock_db_pool) == [
+        (EVENT_GAMES_SQL, {"user_ids": [7], "head_count": 4, "limit": 25, **ALL_FILTER_PARAMS})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_suggest_tags_returns_names(mock_db_pool):
+    mock_db_pool.cursor.fetchall.return_value = [("Dice Rolling",), ("Dexterity",)]
+    assert await suggest_tags(mock_db_pool, "mechanics", "d_") == ["Dice Rolling", "Dexterity"]
+    assert _executed(mock_db_pool) == [
+        (
+            SUGGEST_TAGS_SQL,
+            {"kind": "mechanics", "starts": "d\\_%", "contains": "%d\\_%", "limit": 25},
+        )
+    ]
 
 
 def test_event_games_sql_restricts_to_given_owners():
     sql = " ".join(EVENT_GAMES_SQL.split())
     assert "bg.own = TRUE" in sql
-    assert "bg.userid = ANY(%s::integer[])" in sql
-    assert "bg.minplayers <= %s::integer AND bg.maxplayers >= %s::integer" in sql
+    assert "bg.userid = ANY(%(user_ids)s::integer[])" in sql
+    assert "bg.minplayers <= %(head_count)s::integer" in sql
+    assert "bg.maxplayers >= %(head_count)s::integer" in sql
 
 
 # /eventgames
@@ -308,6 +393,7 @@ async def test_eventgames_head_count_excludes_bots_and_names_unlinked(bot, send,
                 "maxplayers": 5,
                 "owners": ["Linked1"],
                 "total": 1,
+                "unknown_facts": 0,
             }
         ]
     )
@@ -318,7 +404,7 @@ async def test_eventgames_head_count_excludes_bots_and_names_unlinked(bot, send,
     await cog.event_games.callback(cog, _ctx(_guild(event)), "123")
 
     assert linked_mock.await_args.args[1] == [1, 2, 3, 4, 6]
-    games_mock.assert_awaited_once_with(bot.db_pool, [101, 102, 103, 104], 5)
+    games_mock.assert_awaited_once_with(bot.db_pool, [101, 102, 103, 104], 5, filters=PickFilters())
     text = _sent_text(send)
     assert "5 interested" in text
     assert "Catan" in text and "Linked1" in text
@@ -339,7 +425,7 @@ async def test_eventgames_counts_all_interested_users(bot, send, monkeypatch):
     await cog.event_games.callback(cog, _ctx(_guild(event)), "123")
 
     assert linked_mock.await_args.args[1] == list(range(1, 251))
-    games_mock.assert_awaited_once_with(bot.db_pool, [9], 250)
+    games_mock.assert_awaited_once_with(bot.db_pool, [9], 250, filters=PickFilters())
     assert "250 interested" in _sent_text(send)
 
 
@@ -398,14 +484,17 @@ async def test_eventgames_only_lists_games_of_interested_owners(bot, send):
     event = _Event([_user(1, "Ann"), _user(2, "Ben")])
     bot.db_pool.cursor.fetchall.side_effect = [
         [(1, 11, "Ann", "annbgg")],
-        [(13, "Catan", 2, 4, "Ann", 1)],
+        [(13, "Catan", 2, 4, "Ann", 1, 0)],
     ]
     cog = _cog(bot)
 
     await cog.event_games.callback(cog, _ctx(_guild(event)), "123")
 
     executed = _executed(bot.db_pool)
-    assert executed[1] == (EVENT_GAMES_SQL, ([11], 2, 2, 25))
+    assert executed[1] == (
+        EVENT_GAMES_SQL,
+        {"user_ids": [11], "head_count": 2, "limit": 25, **NO_FILTERS},
+    )
     text = _sent_text(send)
     assert "Catan" in text and "Ann" in text
     assert "Ben" in text
@@ -461,6 +550,7 @@ async def test_eventgames_busy_event_fits_one_message(bot, send, monkeypatch):
             "maxplayers": 99,
             "owners": ["Member01", "Member02", "Member03"],
             "total": 900,
+            "unknown_facts": 0,
         }
         for i in range(25)
     ]
@@ -476,6 +566,22 @@ async def test_eventgames_busy_event_fits_one_message(bot, send, monkeypatch):
     assert "showing 25 of 900" in embeds[0].description
     assert "Member25 and 25 more" in embeds[0].description
     assert "Member26" not in embeds[0].description
+
+
+@pytest.mark.asyncio
+async def test_library_list_too_long_for_one_page_is_one_message(bot, send):
+    owners = [f"A Member With A Long Name {i:02}" for i in range(12)]
+    bot.db_pool.cursor.fetchall.return_value = [
+        (i, f"Game {i:02}", owner, 25) for i in range(25) for owner in owners
+    ]
+    cog = _cog(bot)
+
+    await cog.bg_owners.callback(cog, _ctx(), game="game")
+
+    send.assert_awaited_once()
+    view = send.await_args.kwargs["view"]
+    assert len(view.embeds) > 1
+    assert view.message is send.return_value
 
 
 # Chatgpt isolation

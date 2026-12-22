@@ -2,7 +2,8 @@
 
 The BoardGames cog tracks the board games our community owns. Members link their own
 BoardGameGeek (BGG) account, DarkBot stores their collection in PostgreSQL, and anyone can then
-ask who owns a game, which games fit a player count, or which games fit a Discord scheduled event.
+ask who owns a game, which games fit a player count, which games fit a Discord scheduled event, who
+could trade with whom, which games are similar to one they enjoyed, or what a member plays.
 
 ## Setup
 
@@ -20,44 +21,121 @@ All commands support both prefix (`!`) and slash (`/`) syntax.
 
 | Command | Description |
 |---------|-------------|
-| `bglink <bgg_username>` | Link your own BGG account. BGG must confirm the name, and a name already linked to another member is refused. Your collection is stored straight away. |
+| `bglink <bgg_username>` | Link your own BGG account. BGG must confirm the name, and a name already linked to another member is refused. Your collection is stored straight away, and the reply says what other members can see. |
 | `bgunlink` | Unlink your BGG account and delete your stored games. |
 | `bgowners <game>` | Who in the community owns a game whose name contains `<game>`. |
-| `bgplayable <players> [minutes]` | Owned games that support `<players>`, and with `[minutes]` only those whose longest play time fits. Shows the top 25: most owned first, then best BGG rating. Expansions are left out. |
-| `eventgames <event_id>` | For a Discord scheduled event: counts the interested members (bots not counted), lists the games owned by interested linked members that support that head count with each owner (top 25, ordered like `bgplayable`, no expansions), and names interested members who have no link. Server only. |
+| `bgplayable <players> [minutes] [filters]` | Owned games that support `<players>`, and with `[minutes]` only those whose longest play time fits. Shows the top 25: most owned first, then best BGG rating. Expansions are left out. |
+| `eventgames <event_id> [filters]` | For a Discord scheduled event: counts the interested members (bots not counted), lists the games owned by interested linked members that support that head count with each owner (top 25, ordered like `bgplayable`, no expansions), and names interested members who have no link. Server only. |
+| `bgtrades` | Games one linked member offers for trade that another has marked wishlist (except priority 5, "Don't buy this"), want or want to buy, as `Catan: Ann → Ben, Cal` (Ann offers; Ben and Cal want). Nobody is notified. Shows the first 25 games by name. |
+| `bgsimilar <game>` | Owned games that share the most mechanics and categories with a library game, then best BGG rating (top 10, no expansions), with their owners and what they share. `<game>` is a BGG ID or part of a name; digits are tried as an ID first, so `1846` finds the game titled 1846 unless a library game has that ID. |
+| `bghot` | The board games BGG lists as hot now, live from BGG, with the owners of those the community has. |
+| `bgstats [member]` | A linked member's 10 most played games, and up to 10 games they own with no logged plays, with the full count. Without `[member]` it shows your own. Server only. |
+| `bgplays [member]` | The newest 25 plays a linked member logged on BGG, live from BGG, with their total. Without `[member]` it shows your own. Server only. |
 | `bgsearch <query>` | Search BGG and show the best match (exact title first, then most rated) plus up to four other matches. Misspelled titles fall back to the closest names. |
-| `bginfo <bgg_id>` | Show BGG details for one game. |
+| `bginfo <bgg_id>` | Show a card for one game: cover, players, play time, complexity and a link to its BGG page. Library games are answered from the stored facts. Other games are looked up on BGG, unless facts from the last 30 days are stored; older facts are shown only when BGG does not answer. |
 | `bggcollection <bgg_username>` | Show a BGG user's collection live from BGG. |
 
 ### Owner and admin commands
 
 | Command | Description |
 |---------|-------------|
-| `manualbggupdate` | Bot owner only: run the library sync now. |
+| `manualbggupdate` | Bot owner only: run the library sync now, including the game facts. The reply covers the collections; the facts result goes to the log. |
 | `adduser` | Administrators only: add a member to the users table. |
 
-`bgowners`, `bgplayable` and `eventgames` answer from the stored library only; they make no BGG
-request. Games come from members who are linked and enabled, and only games marked as owned are
-counted. Results show up to 25 games and say when more matched (`showing 25 of 30`).
+`bgowners`, `bgplayable`, `eventgames`, `bgtrades`, `bgsimilar` and `bgstats` answer from the stored
+library only; they make no BGG request. Games come from members who are linked and enabled, and
+except in `bgtrades` and the most played list of `bgstats` only games marked as owned are counted.
+Except for `bgsimilar` and `bgstats`, which show 10 per list, results show up to 25 games and say
+when more matched (`showing 25 of 30`).
+
+`bgstats` uses the play counts from the last sync. "No logged plays" means none were logged on BGG,
+not that the game was never played. Games whose play count is not known, and expansions, are in
+neither list. The most played list includes games the member no longer owns but still has in their
+BGG collection.
+
+`bgplays` shows the date, the game and how many times it was played. A date BGG does not know is
+shown as `Date unknown`. When BGG does not answer, the reply says so rather than showing no plays.
+
+`bgsimilar` uses the stored game facts. It cannot compare games that have none yet, and says how
+many owned games it left out for that reason. When nothing is similar, it only says that such games
+are not included. If the database fails, `bghot` still shows the list and says it could not check
+who owns the games.
+
+`bgplayable` and `eventgames` take these filters, in this order after their other options. They use
+the stored game facts:
+
+| Filter | Keeps |
+|--------|-------|
+| `max_weight` | Games whose complexity is at most this, from 1 (light) to 5 (heavy) |
+| `best` | Games most voters call best at `<players>`, or at the event's head count |
+| `category` | Games with a BGG category whose name contains this text, such as `Economic` |
+| `mechanic` | Games with a BGG mechanic whose name contains this text, such as `Dice Rolling` |
+
+With the prefix, put names of several words in quotes:
+`!bgplayable 4 60 2.5 yes Economic "Dice Rolling"`. A game that might fit but lacks a fact the filters need is left out, and the reply says
+how many were. When nothing fits, it only says that such games are not included.
+
+Both replies have a **Pick one** button that anyone may click: it draws one of the listed games and
+posts its card. `eventgames` also has **Start vote** when at least 2 games fit. Only the member who
+ran the command may click it. It posts a Discord poll of the first 5 games that allows several
+answers and runs for 24 hours. Each list can start one poll. The bot needs the **Create Polls**
+permission in the channel.
+
+Lists longer than one page arrive as one message with **Previous** and **Next** buttons. Anyone may
+turn the pages. All buttons are disabled 10 minutes after the last click. Buttons sent before the
+bot restarted stay visible but no longer work; run the command again.
+
+With slash commands, Discord suggests values while you type:
+
+| Option | Suggestions |
+|--------|-------------|
+| `bgowners` `game` | Names of games in the community library |
+| `bginfo` `game_id`, `bgsimilar` `game` | The same games by name; picking one fills in its BGG ID |
+| `eventgames` `event_id` | The server's scheduled and active events, soonest first |
+| `bgplayable` and `eventgames` `category`, `mechanic` | Categories and mechanics of games in the community library |
+
+Suggestions show up to 25 matches. For games, names that start with the typed text come first, then
+the most owned. Categories and mechanics work the same way, with those most games have first.
+You can still type any other value, and prefix commands work without suggestions. If the database
+fails or takes longer than 2 seconds, nothing is suggested and a warning is logged.
 
 `bgplayable` with minutes leaves out games whose play time is not known yet, and says how many it
 left out. Play times fill in at the next daily sync.
 
+## What other members can see
+
+Linking a BGG account makes these visible to everyone in the server, under the member's display
+name:
+
+- the games they own (`bgowners`, `bgplayable`, `eventgames`, `bgsimilar`, `bghot`)
+- the games they offer for trade, and the games they marked wishlist, want or want to buy, when
+  another member's list matches (`bgtrades`)
+- how often they played their games (`bgstats`), and their newest logged plays (`bgplays`)
+
+`bglink` says so when it links an account. `bgunlink` deletes the stored games and the link, so the
+member no longer appears in any of these commands. Plays stay on BGG.
+
 ## BGG endpoints DarkBot uses
 
-DarkBot calls three BGG XML API2 endpoints, always with the `BGG_API_TOKEN` bearer token:
+DarkBot calls five BGG XML API2 endpoints, always with the `BGG_API_TOKEN` bearer token:
 
 | Endpoint | Used by | Request |
 |----------|---------|---------|
 | `https://boardgamegeek.com/xmlapi2/search` | `bgsearch` | `query=<text>&type=boardgame,boardgameexpansion` |
-| `https://boardgamegeek.com/xmlapi2/thing` | `bgsearch`, `bginfo` | `id=<bgg ids, up to 20>&stats=1` |
+| `https://boardgamegeek.com/xmlapi2/thing` | `bgsearch`, `bginfo` (games with no current stored facts), daily sync | `id=<bgg ids, up to 20>&stats=1` |
 | `https://boardgamegeek.com/xmlapi2/collection` | `bglink`, `bggcollection`, daily sync | `username=<name>&stats=1&subtype=boardgame`; `bglink` and the sync repeat it with `subtype=boardgameexpansion` to tell expansions apart |
+| `https://boardgamegeek.com/xmlapi2/hot` | `bghot` | `type=boardgame` |
+| `https://boardgamegeek.com/xmlapi2/plays` | `bgplays` | `username=<name>`; only the first page, which holds up to 100 plays |
 
 When a BGG session cookie is configured, `collection` requests also send it with `showprivate=1`
-so members with private collections can be synced. `search` and `thing` results are shown to the
-member who asked and are not stored.
+so members with private collections can be synced. The daily sync stores part of each `thing`
+result (see below). What `bgsearch`, `bginfo`, `bggcollection`, `bghot` and `bgplays` fetch is shown
+in the reply and is not stored.
 
-DarkBot does not use the `hot`, `plays`, `user`, or forum endpoints.
+From a play, DarkBot reads only the date, the quantity, and the game's id and name. BGG's reply can
+also hold the location, comments and the other players; DarkBot drops those and never shows them.
+
+DarkBot does not use the `user` or forum endpoints.
 
 ## BGG data DarkBot stores
 
@@ -66,11 +144,21 @@ username, whether their collection was private at the last sync, and whether the
 
 For each game in a linked member's collection (`boardgames` table): the BGG id, the name, the
 average rating, the collection status flags (owned, previously owned, for trade, want, want to
-play, want to buy, wishlist, preordered), the minimum and maximum player counts, the minimum and
+play, want to buy, wishlist without "Don't buy this" entries, preordered), the minimum and maximum player counts, the minimum and
 maximum play times, the member's logged play count as reported in the collection, the BGG rating
 (Bayesian average), and whether it is an expansion.
 
-`bgunlink` deletes the member's stored games and clears their BGG username.
+For each game in any linked member's collection, once per game (`bgg_games` table): the BGG id, the
+name, the year published, the minimum age, the minimum and maximum player counts, the minimum and
+maximum play times, the complexity (BGG's average weight, 1 to 5), the player count most voters
+called best, the number of ratings, the average rating, the categories, the mechanics, the links to
+the cover image and its thumbnail, and when DarkBot fetched them. A value BGG does not know is
+stored as empty.
+
+DarkBot does not store individual plays, only the play count per game listed above.
+
+`bgunlink` deletes the member's stored games and clears their BGG username. Rows in `bgg_games` say
+nothing about members and stay.
 
 This data stays in DarkBot's database and is used only by the BoardGames cog and the Database cog's
 library listings (`listboardgames`, `bgcount`). No BGG data is sent
@@ -85,6 +173,12 @@ BGG refuses as private is marked private and skipped by later syncs until the me
 `bglink` again. If BGG rejects
 the bot's own token, the sync stops without changing any member. `manualbggupdate` runs the same
 sync on demand.
+
+After the collections, the sync fetches facts from `thing` for library games that have none, then
+for games whose facts are older than 30 days, oldest first. It asks for 20 games per request and
+waits 5 seconds before each. A failed request is tried up to 3 times; a third failure or a rejected
+token ends the pass, and the next sync continues from there. Stored facts are only ever replaced by
+a new answer, so they stay when BGG fails or leaves a game out of its reply.
 
 ## Credit
 

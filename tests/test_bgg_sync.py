@@ -4,6 +4,7 @@ import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import discord
 import pytest
 from utils.boardgames import (
     SYNC_BACKOFF,
@@ -204,9 +205,134 @@ def _cog(bot, token=TOKEN):
     return BoardGames(bot)
 
 
+@pytest.fixture
+def refresh_facts(monkeypatch):
+    refresh = AsyncMock(return_value={"needed": 0, "stored": 0, "unanswered": 0})
+    monkeypatch.setattr("bot.cogs.BoardGames.refresh_game_facts", refresh, raising=False)
+    return refresh
+
+
+SUMMARY = {"users": 2, "synced": 2, "denied": 0, "marked_private": 0, "failed": 0}
+
+
+@pytest.mark.asyncio
+async def test_daily_sync_refreshes_facts_after_the_collections_under_the_lock(
+    bot, monkeypatch, refresh_facts
+):
+    cog = _cog(bot)
+    order = []
+
+    async def _process(*args, **kwargs):
+        order.append("collections")
+        return SUMMARY
+
+    async def _refresh(*args, **kwargs):
+        order.append("facts")
+        assert cog._sync_lock.locked()
+        return {}
+
+    monkeypatch.setattr("bot.cogs.BoardGames.bg_utils.process_bgg_users", _process)
+    refresh_facts.side_effect = _refresh
+
+    await cog.daily_library_sync.coro(cog)
+
+    assert order == ["collections", "facts"]
+    refresh_facts.assert_awaited_once_with(bot.db_pool, bot.http_session, bot.logger, TOKEN)
+    assert not cog._sync_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_daily_loop_survives_a_failed_facts_pass(bot, monkeypatch, refresh_facts, caplog):
+    cog = _cog(bot)
+    monkeypatch.setattr(
+        "bot.cogs.BoardGames.bg_utils.process_bgg_users", AsyncMock(return_value=SUMMARY)
+    )
+    refresh_facts.side_effect = RuntimeError("no bgg_games table")
+    caplog.set_level(logging.INFO)
+
+    await cog.daily_library_sync.coro(cog)
+
+    refresh_facts.assert_awaited_once()
+    assert not cog._sync_lock.locked()
+    assert "Daily BGG library sync completed" in caplog.text
+    assert "Daily BGG library sync failed" not in caplog.text
+    assert "no bgg_games table" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [None, RuntimeError("boom")])
+async def test_manual_update_sends_its_summary_before_the_facts_pass(
+    bot, monkeypatch, refresh_facts, error
+):
+    cog = _cog(bot)
+    send = AsyncMock()
+    monkeypatch.setattr("bot.cogs.BoardGames.send_for_context", send)
+    monkeypatch.setattr(
+        "bot.cogs.BoardGames.bg_utils.process_bgg_users", AsyncMock(return_value=SUMMARY)
+    )
+    sent_before_facts = []
+
+    async def _refresh(*args, **kwargs):
+        sent_before_facts.extend(c.args[1] for c in send.await_args_list)
+        assert cog._sync_lock.locked()
+        if error:
+            raise error
+        return {}
+
+    refresh_facts.side_effect = _refresh
+    ctx = SimpleNamespace(interaction=None, command="manualbggupdate")
+
+    await cog.manual_bgg_update.callback(cog, ctx)
+
+    refresh_facts.assert_awaited_once()
+    assert "2/2 synced" in sent_before_facts[-1]
+    assert send.await_count == len(sent_before_facts)
+
+
+@pytest.mark.asyncio
+async def test_manual_update_outlasting_the_slash_token_still_refreshes_facts(
+    bot, monkeypatch, refresh_facts
+):
+    cog = _cog(bot)
+    monkeypatch.setattr(
+        "bot.cogs.BoardGames.bg_utils.process_bgg_users", AsyncMock(return_value=SUMMARY)
+    )
+    expired = discord.HTTPException(
+        response=SimpleNamespace(status=401, reason="Unauthorized"),
+        message={"code": 50027, "message": "Invalid Webhook Token"},
+    )
+    ctx = SimpleNamespace(
+        interaction=SimpleNamespace(
+            response=SimpleNamespace(is_done=lambda: True),
+            followup=SimpleNamespace(send=AsyncMock(side_effect=expired)),
+        ),
+        channel=SimpleNamespace(send=AsyncMock()),
+        bot=bot,
+        command="manualbggupdate",
+    )
+
+    await cog.manual_bgg_update.callback(cog, ctx)
+
+    refresh_facts.assert_awaited_once()
+    assert "2/2 synced" in ctx.channel.send.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_rejected_token_skips_the_facts_pass(bot, monkeypatch, refresh_facts):
+    cog = _cog(bot)
+    monkeypatch.setattr(
+        "bot.cogs.BoardGames.bg_utils.process_bgg_users",
+        AsyncMock(side_effect=BGGAuthError("bad token")),
+    )
+
+    await cog.daily_library_sync.coro(cog)
+
+    refresh_facts.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error", [BGGAuthError("bad token"), RuntimeError("boom")])
-async def test_daily_body_swallows_errors(bot, monkeypatch, error):
+async def test_daily_body_swallows_errors(bot, monkeypatch, refresh_facts, error):
     cog = _cog(bot)
     process = AsyncMock(side_effect=error)
     monkeypatch.setattr("bot.cogs.BoardGames.bg_utils.process_bgg_users", process)
@@ -219,7 +345,7 @@ async def test_daily_body_swallows_errors(bot, monkeypatch, error):
 
 
 @pytest.mark.asyncio
-async def test_daily_sync_waits_for_a_manual_sync_holding_the_lock(bot, monkeypatch):
+async def test_daily_sync_waits_for_a_manual_sync_holding_the_lock(bot, monkeypatch, refresh_facts):
     cog = _cog(bot)
     release = asyncio.Event()
     started = []
@@ -246,7 +372,7 @@ async def test_daily_sync_waits_for_a_manual_sync_holding_the_lock(bot, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_lock_waiter_proceeds_after_holder_raises(bot, monkeypatch):
+async def test_lock_waiter_proceeds_after_holder_raises(bot, monkeypatch, refresh_facts):
     cog = _cog(bot)
     calls = []
 
@@ -269,7 +395,7 @@ async def test_lock_waiter_proceeds_after_holder_raises(bot, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_manual_update_when_locked_replies_already_running(bot, monkeypatch):
+async def test_manual_update_when_locked_replies_already_running(bot, monkeypatch, refresh_facts):
     cog = _cog(bot)
     process = AsyncMock()
     send = AsyncMock()

@@ -1,11 +1,14 @@
 import asyncio
 import xml.etree.ElementTree as ET
+from datetime import date
 from typing import Literal
 
 import aiohttp
 
 BASE_URL = "https://boardgamegeek.com/xmlapi/"
 API2_BASE_URL = "https://boardgamegeek.com/xmlapi2/"
+GAME_PAGE_URL = "https://boardgamegeek.com/boardgame/"
+MAX_GAME_ID = 2_147_483_647  # the largest value a PostgreSQL integer holds
 BGG_CREDIT_FOOTER = "Data from BoardGameGeek"
 QUEUED_ATTEMPTS = 7
 # The library sync makes two requests per member; faster than this, BGG answers 429 partway through.
@@ -199,47 +202,99 @@ def parse_bgg_things(xml_data: str) -> dict[str, dict[str, object]]:
     return {item.attrib.get("id", "N/A"): _parse_thing_item(item) for item in root.findall("item")}
 
 
-def _parse_thing_item(item: ET.Element) -> dict[str, object]:
-    name = next(
-        (name_el.attrib.get("value") for name_el in item.findall("name") if name_el.attrib.get("type") == "primary"),
-        None,
-    )
-    if not name:
-        name = item.find("name").attrib.get("value", "Unknown") if item.find("name") is not None else "Unknown"
+def build_game_details(
+    *,
+    bggid,
+    name: str,
+    yearpublished: int | None,
+    minage: int | None,
+    minplayers: int | None,
+    maxplayers: int | None,
+    minplaytime: int | None,
+    maxplaytime: int | None,
+    weight: float | None,
+    bestplayers: str | None,
+    usersrated: int | None,
+    avgrating: float | None,
+    categories: list[str],
+    mechanics: list[str],
+    image: str | None,
+    thumbnail: str | None,
+) -> dict[str, object]:
+    """The one shape of a game's details, whether they come from BGG or from the database."""
 
-    stats = item.find("statistics/ratings")
-    poll = item.find("poll[@name='suggested_numplayers']")
-    best_count = "N/A"
-    max_votes = -1
-    if poll is not None:
-        for results in poll.findall("results"):
-            best = results.find("result[@value='Best']")
-            if best is None:
-                continue
-            votes = safe_convert(best.attrib.get("numvotes"), 0)
-            if votes > max_votes:
-                max_votes = votes
-                best_count = results.attrib.get("numplayers", "N/A")
-
-    avg_rating = "N/A"
-    users_rated = "N/A"
-    if stats is not None:
-        average_el = stats.find("average")
-        users_rated_el = stats.find("usersrated")
-        avg_rating = average_el.attrib.get("value", "N/A") if average_el is not None else "N/A"
-        users_rated = users_rated_el.attrib.get("value", "N/A") if users_rated_el is not None else "N/A"
-        if avg_rating != "N/A":
-            avg_rating = f"{float(avg_rating):.2f}"
+    def text(value) -> str:
+        return "N/A" if value is None else str(value)
 
     return {
-        "bggid": item.attrib.get("id", "N/A"),
+        "bggid": str(bggid),
         "name": name,
-        "yearpublished": item.find("yearpublished").attrib.get("value", "N/A") if item.find("yearpublished") is not None else "N/A",
-        "minage": item.find("minage").attrib.get("value", "N/A") if item.find("minage") is not None else "N/A",
-        "users_rated": users_rated,
-        "avg_rating": avg_rating,
-        "best_count": best_count,
+        "yearpublished": text(yearpublished),
+        "minage": text(minage),
+        "users_rated": text(usersrated),
+        "avg_rating": "N/A" if avgrating is None else f"{avgrating:.2f}",
+        "best_count": text(bestplayers),
+        "minplayers": minplayers,
+        "maxplayers": maxplayers,
+        "minplaytime": minplaytime,
+        "maxplaytime": maxplaytime,
+        "weight": weight,
+        "categories": categories,
+        "mechanics": mechanics,
+        "image": image,
+        "thumbnail": thumbnail,
     }
+
+
+def _element_value(item: ET.Element, path: str) -> str | None:
+    element = item.find(path)
+    return element.attrib.get("value") if element is not None else None
+
+
+def _best_player_count(item: ET.Element) -> str | None:
+    best_count = None
+    max_votes = 0
+    for results in item.findall("poll[@name='suggested_numplayers']/results"):
+        best = results.find("result[@value='Best']")
+        votes = safe_convert(best.attrib.get("numvotes"), 0) if best is not None else 0
+        if votes > max_votes:
+            max_votes = votes
+            best_count = results.attrib.get("numplayers")
+    return best_count
+
+
+def _parse_thing_item(item: ET.Element) -> dict[str, object]:
+    def number(path: str, data_type=int):
+        """BGG sends 0 for a value it does not know."""
+        return safe_convert(_element_value(item, path), None, data_type) or None
+
+    def link_names(link_type: str) -> list[str]:
+        links = item.findall(f"link[@type='{link_type}']")
+        return [link.attrib["value"] for link in links if link.attrib.get("value")]
+
+    def url(tag: str) -> str | None:
+        return (item.findtext(tag) or "").strip() or None
+
+    return build_game_details(
+        bggid=item.attrib.get("id", "N/A"),
+        name=_element_value(item, "name[@type='primary']")
+        or _element_value(item, "name")
+        or "Unknown",
+        yearpublished=number("yearpublished"),
+        minage=number("minage"),
+        minplayers=number("minplayers"),
+        maxplayers=number("maxplayers"),
+        minplaytime=number("minplaytime"),
+        maxplaytime=number("maxplaytime"),
+        weight=number("statistics/ratings/averageweight", float),
+        bestplayers=_best_player_count(item),
+        usersrated=safe_convert(_element_value(item, "statistics/ratings/usersrated"), None),
+        avgrating=number("statistics/ratings/average", float),
+        categories=link_names("boardgamecategory"),
+        mechanics=link_names("boardgamemechanic"),
+        image=url("image"),
+        thumbnail=url("thumbnail"),
+    )
 
 
 async def fetch_bgg_thing(
@@ -251,12 +306,16 @@ async def fetch_bgg_thing(
     url = f"{API2_BASE_URL}thing"
     params = {"id": game_id, "stats": 1}
 
-    async with session.get(
-        url, headers=build_bgg_lookup_headers(None, api_token), params=params
-    ) as response:
-        status = response.status
-        if status == 200:
-            return parse_bgg_thing(await response.text()), 200
+    try:
+        async with session.get(
+            url, headers=build_bgg_lookup_headers(None, api_token), params=params
+        ) as response:
+            status = response.status
+            if status == 200:
+                return parse_bgg_thing(await response.text()), 200
+    except (aiohttp.ClientError, TimeoutError) as e:
+        logger.warning("BGG thing lookup for %s failed: %r", game_id, e)
+        return None, None
 
     logger.warning("BGG thing lookup for %s returned %s", game_id, status)
     return None, status
@@ -286,6 +345,114 @@ async def fetch_bgg_things(
     return {}, status
 
 
+def parse_hot_games(xml_data: str | None) -> list[dict] | None:
+    """Parse BGG's hot list in BGG's order; None when the reply is not a hot list."""
+    try:
+        root = ET.fromstring(xml_data or "")
+    except ET.ParseError:
+        return None
+    if root.tag != "items":
+        return None
+
+    games = []
+    for item in root.findall("item"):
+        bggid = safe_convert(item.get("id"), None)
+        name = _element_value(item, "name")
+        if bggid is not None and name:
+            games.append({"rank": safe_convert(item.get("rank"), None), "bggid": bggid, "name": name})
+    return games
+
+
+async def fetch_hot_games(
+    session: aiohttp.ClientSession, logger, api_token: str | None = None
+) -> tuple[list[dict] | None, int | None]:
+    """Fetch the board games BGG lists as hot; returns (games or None, HTTP status or None)."""
+    try:
+        async with session.get(
+            f"{API2_BASE_URL}hot",
+            headers=build_bgg_lookup_headers(None, api_token),
+            params={"type": "boardgame"},
+        ) as response:
+            status = response.status
+            if status == 200:
+                body = await response.text()
+                games = parse_hot_games(body)
+                if games is None:
+                    logger.warning("BGG sent no hot list: %s", body[:200])
+                return games, 200
+    except (aiohttp.ClientError, TimeoutError) as e:
+        logger.warning("BGG hot list request failed: %r", e)
+        return None, None
+
+    logger.warning("BGG hot list request returned %s", status)
+    return None, status
+
+
+def _play_date(text: str | None) -> str | None:
+    """The date as BGG wrote it, or None when it is not a real one, such as 0000-00-00."""
+    try:
+        date.fromisoformat(text or "")
+    except ValueError:
+        return None
+    return text
+
+
+def parse_plays(xml_data: str | None) -> tuple[list[dict], int] | None:
+    """Parse a member's plays, in BGG's order, and their total; None when it is not a plays list.
+
+    Locations, comments and players are dropped: they can name people who never linked an account.
+    """
+    try:
+        root = ET.fromstring(xml_data or "")
+    except ET.ParseError:
+        return None
+    total = safe_convert(root.get("total"), None)
+    if root.tag != "plays" or total is None:
+        return None
+
+    plays = []
+    for play in root.findall("play"):
+        item = play.find("item")
+        bggid = safe_convert(item.get("objectid"), None) if item is not None else None
+        name = item.get("name") if item is not None else None
+        if bggid is not None and name:
+            plays.append(
+                {
+                    "date": _play_date(play.get("date")),
+                    "quantity": safe_convert(play.get("quantity"), 1),
+                    "bggid": bggid,
+                    "name": name,
+                }
+            )
+    return plays, total
+
+
+async def fetch_plays(
+    session: aiohttp.ClientSession, username: str, logger, api_token: str | None = None
+) -> tuple[tuple[list[dict], int] | None, int | None]:
+    """Fetch a BGG user's newest plays, up to 100; returns ((plays, total) or None, HTTP status or None)."""
+    try:
+        async with session.get(
+            f"{API2_BASE_URL}plays",
+            headers=build_bgg_lookup_headers(None, api_token),
+            params={"username": username},
+        ) as response:
+            status = response.status
+            if status == 200:
+                body = await response.text()
+                result = parse_plays(body)
+                if result is None:
+                    # The body can name other people, so only BGG's own error message is logged.
+                    logger.warning("BGG sent no plays list for %s: %s", username, parse_bgg_error(body))
+                return result, 200
+    except (aiohttp.ClientError, TimeoutError) as e:
+        logger.warning("BGG plays request for %s failed: %r", username, e)
+        return None, None
+
+    logger.warning("BGG plays request for %s returned %s", username, status)
+    return None, status
+
+
 def is_bgg_collection(xml_data: str | None) -> bool:
     """True for a real collection response, even an empty one; False for errors and junk."""
     try:
@@ -303,6 +470,11 @@ def _merge_copies(items: list[dict[str, object]]) -> list[dict[str, object]]:
             for field in COPY_FIELDS:
                 first[field] = max(first[field], item[field])
     return list(merged.values())
+
+
+def _is_wishlisted(status: ET.Element) -> bool:
+    """BGG also keeps games a member marked "Don't buy this" on the wishlist, as priority 5."""
+    return status.get("wishlist") == "1" and status.get("wishlistpriority") != "5"
 
 
 def parse_bgg_collection(xml_data: str) -> list[dict[str, object]]:
@@ -340,7 +512,7 @@ def parse_bgg_collection(xml_data: str) -> list[dict[str, object]]:
                 "want": status.get("want", "0") == "1" if status is not None else False,
                 "wanttoplay": status.get("wanttoplay", "0") == "1" if status is not None else False,
                 "wanttobuy": status.get("wanttobuy", "0") == "1" if status is not None else False,
-                "wishlist": status.get("wishlist", "0") == "1" if status is not None else False,
+                "wishlist": _is_wishlisted(status) if status is not None else False,
                 "preordered": status.get("preordered", "0") == "1" if status is not None else False,
                 "minplayers": safe_convert(stats.get("minplayers") if stats is not None else None, 0),
                 "maxplayers": safe_convert(stats.get("maxplayers") if stats is not None else None, 0),
