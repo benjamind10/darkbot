@@ -13,7 +13,6 @@ from utils import boardgames as bg_utils
 
 class BoardGames(commands.Cog):
     API2_BASE_URL = bg_utils.API2_BASE_URL
-    HTML_BASE_URL = bg_utils.HTML_BASE_URL
 
     def __init__(self, bot):
         self.bot = bot
@@ -41,7 +40,7 @@ class BoardGames(commands.Cog):
         return False
 
     def _build_bgg_info_embed(self, game):
-        return discord.Embed(
+        embed = discord.Embed(
             color=self.bot.embed_color,
             title=f"**{game['name']}**",
             description=(
@@ -53,11 +52,14 @@ class BoardGames(commands.Cog):
                 f"**Average Rating:** {game['avg_rating']}"
             ),
         )
+        embed.set_footer(text=bg_utils.BGG_CREDIT_FOOTER)
+        return embed
 
-    def _build_bgg_search_results_embed(self, search_query, games):
+    def _build_bgg_search_results_embed(self, search_query, games, description=None):
         embed = discord.Embed(
             color=self.bot.embed_color,
             title=f"Top 5 search results for '{search_query}'",
+            description=description,
         )
         for game in games:
             embed.add_field(
@@ -65,6 +67,7 @@ class BoardGames(commands.Cog):
                 value=f"ID: {game['bggid']}",
                 inline=False,
             )
+        embed.set_footer(text=bg_utils.BGG_CREDIT_FOOTER)
         return embed
 
     async def _send_bgg_info_result(self, ctx, game, status, game_id):
@@ -126,6 +129,7 @@ class BoardGames(commands.Cog):
                 description=description,
                 color=color,
             )
+            embed.set_footer(text=bg_utils.BGG_CREDIT_FOOTER)
             await send_for_context(ctx, embed=embed)
             self.bot.logger.info(f"Sent page {i + 1} of {len(pages)} for {title}")
 
@@ -173,15 +177,15 @@ class BoardGames(commands.Cog):
             self.bot.http_session,
             top_game["bggid"],
             self.bot.logger,
-            cookie_value=self.bot.config.services.bgg_cookie,
-                api_token=self._bgg_api_token(),
+            api_token=self._bgg_api_token(),
         )
         if game is not None and game_status == 200:
             await send_for_context(ctx, embed=self._build_bgg_info_embed(game))
             return
 
-        embed = self._build_bgg_search_results_embed(search_query, games)
-        embed.set_footer(text="Could not fetch details for the top result.")
+        embed = self._build_bgg_search_results_embed(
+            search_query, games, description="Could not fetch details for the top result."
+        )
         await send_for_context(ctx, embed=embed)
 
     @commands.hybrid_command(
@@ -206,8 +210,7 @@ class BoardGames(commands.Cog):
             self.bot.http_session,
             game_id,
             self.bot.logger,
-            cookie_value=self.bot.config.services.bgg_cookie,
-                api_token=self._bgg_api_token(),
+            api_token=self._bgg_api_token(),
         )
         if game is None and status == 200:
             await send_for_context(ctx, "Game not found.")
@@ -242,10 +245,23 @@ class BoardGames(commands.Cog):
                 self.bot.http_session,
                 cookie_value=self.bot.config.services.bgg_cookie,
                 api_token=self._bgg_api_token(),
+                queued_attempts=bg_utils.QUEUED_ATTEMPTS,
             )
 
-            if status == 200 and xml_data:
+            bgg_error = bg_utils.parse_bgg_error(xml_data) if status == 200 and xml_data else None
+            if bgg_error == "Invalid username specified":
+                await send_for_context(ctx, f"BGG has no user named {username}.")
+                self.bot.logger.warning(f"BGG has no user named {username}")
+            elif bgg_error:
+                await send_for_context(ctx, f"BGG returned an error: {bgg_error}")
+                self.bot.logger.warning(f"BGG collection error for {username}: {bgg_error}")
+            elif status == 200 and xml_data:
                 games = bg_utils.parse_bgg_collection(xml_data)
+                if not games:
+                    await send_for_context(ctx, f"{username}'s collection has no board games.")
+                    self.bot.logger.info(f"BGG collection for {username} is empty")
+                    return
+
                 formatted_games = []
                 for item in games:
                     min_players = item.get("minplayers", "N/A")

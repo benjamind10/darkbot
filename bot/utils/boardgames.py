@@ -1,13 +1,12 @@
 import asyncio
-import html
-import re
 import xml.etree.ElementTree as ET
 
 import aiohttp
 
 BASE_URL = "https://boardgamegeek.com/xmlapi/"
 API2_BASE_URL = "https://boardgamegeek.com/xmlapi2/"
-HTML_BASE_URL = "https://boardgamegeek.com/"
+BGG_CREDIT_FOOTER = "Data from BoardGameGeek"
+QUEUED_ATTEMPTS = 7
 BGG_USER_AGENT = "DarkBot (https://github.com/benjamind10/darkbot)"
 BGG_API_HEADERS = {
     "User-Agent": BGG_USER_AGENT,
@@ -15,14 +14,6 @@ BGG_API_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
     "Cache-Control": "no-cache",
     "Pragma": "no-cache",
-}
-BGG_BROWSER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.9",
-    "Cache-Control": "no-cache",
-    "Pragma": "no-cache",
-    "Upgrade-Insecure-Requests": "1",
 }
 SET_BGG_PRIVATE_SQL = """
 UPDATE users
@@ -73,7 +64,6 @@ async def search_bgg_games(
     api_token: str | None = None,
 ) -> tuple[list[dict[str, str]], str | None, int | None]:
     search_url = f"{API2_BASE_URL}search"
-    html_search_url = f"{HTML_BASE_URL}search/boardgame"
 
     async with session.get(
         search_url,
@@ -84,19 +74,26 @@ async def search_bgg_games(
             games = parse_bgg_search(await response.text())
             return games, "xml", 200
 
-        logger.warning("BGG XML search failed, status: %s; trying HTML search", response.status)
+        logger.warning("BGG XML search failed, status: %s", response.status)
+        return [], "xml", response.status
 
-    async with session.get(
-        html_search_url,
-        headers=BGG_BROWSER_HEADERS,
-        params={"q": search_query},
-    ) as response:
-        if response.status == 200:
-            games = parse_bgg_search_html(await response.text())
-            return games, "html", 200
 
-        logger.error("BGG HTML search failed, status: %s", response.status)
-        return [], "html", response.status
+def parse_bgg_error(xml_data: str) -> str | None:
+    """Return the first BGG ``<errors>/<error>/<message>`` text, or None."""
+
+    try:
+        root = ET.fromstring(xml_data)
+    except ET.ParseError:
+        return None
+
+    errors = root if root.tag == "errors" else root.find(".//errors")
+    if errors is None:
+        return None
+
+    message = errors.findtext("error/message")
+    if message is None or not message.strip():
+        return None
+    return message.strip()
 
 
 def parse_bgg_search(xml_data: str) -> list[dict[str, str]]:
@@ -126,35 +123,6 @@ def parse_bgg_search(xml_data: str) -> list[dict[str, str]]:
                 else "N/A",
             }
         )
-
-    return results
-
-
-def parse_bgg_search_html(html_data: str) -> list[dict[str, str]]:
-    """Parse BGG HTML search results into normalized dictionaries."""
-
-    results: list[dict[str, str]] = []
-    seen_ids: set[str] = set()
-    pattern = re.compile(
-        r"<a\s+[^>]*href=[\"']/boardgame/(?P<id>\d+)/[^\"']*[\"'][^>]*class=[\"']primary[\"'][^>]*>"
-        r"(?P<name>.*?)</a>\s*<span\s+class=[\"']smallerfont dull[\"']>\((?P<year>[^)]*)\)</span>",
-        re.IGNORECASE | re.DOTALL,
-    )
-
-    for match in pattern.finditer(html_data):
-        bggid = match.group("id")
-        if bggid in seen_ids:
-            continue
-
-        name = re.sub(r"<[^>]+>", "", match.group("name"))
-        results.append(
-            {
-                "bggid": bggid,
-                "name": html.unescape(name).strip() or "Unknown",
-                "yearpublished": html.unescape(match.group("year")).strip() or "N/A",
-            }
-        )
-        seen_ids.add(bggid)
 
     return results
 
@@ -217,26 +185,20 @@ async def fetch_bgg_thing(
     session: aiohttp.ClientSession,
     game_id: str,
     logger,
-    cookie_value: str | None = None,
     api_token: str | None = None,
 ):
     url = f"{API2_BASE_URL}thing"
     params = {"id": game_id, "stats": 1}
 
-    async def _request(headers: dict[str, str]):
-        async with session.get(url, headers=headers, params=params) as response:
-            status = response.status
-            if status == 200:
-                game = parse_bgg_thing(await response.text())
-                return game, 200
-            return None, status
+    async with session.get(
+        url, headers=build_bgg_lookup_headers(None, api_token), params=params
+    ) as response:
+        status = response.status
+        if status == 200:
+            return parse_bgg_thing(await response.text()), 200
 
-    headers = build_bgg_lookup_headers(None, api_token)
-    game, status = await _request(headers)
-    if status in (401, 403) and has_bgg_cookie(cookie_value):
-        logger.warning("BGG thing lookup for %s was blocked with %s; retrying with configured cookie", game_id, status)
-        game, status = await _request(build_bgg_lookup_headers(cookie_value, api_token))
-    return game, status
+    logger.warning("BGG thing lookup for %s returned %s", game_id, status)
+    return None, status
 
 
 def parse_bgg_collection(xml_data: str) -> list[dict[str, object]]:
@@ -293,13 +255,16 @@ async def fetch_bgg_collection(
     max_attempts: int = 3,
     backoff: float = 2.0,
     api_token: str | None = None,
+    queued_attempts: int | None = None,
 ):
     """Fetch a user's BGG collection with retries for transient errors and
     improved logging for diagnostics.
 
     Behavior:
     - 200 -> return body
-    - 202 -> server is processing; retry with fixed delay
+    - 202 -> server is processing; retry after 5 s. With ``queued_attempts`` set,
+      202s get their own budget of that many tries (sleeping only between tries)
+      and return (None, 202) once it is spent; otherwise they share ``max_attempts``.
     - 429 -> respect Retry-After header if present, otherwise backoff
     - 401/403 -> authorization error: log detailed info and return None (no retry)
     - 5xx -> retry with exponential backoff
@@ -310,8 +275,11 @@ async def fetch_bgg_collection(
     logger.info("Attempting to fetch BGG collection for user: %s", username)
 
     last_status = None
+    attempt = 0
+    queued = 0
 
-    for attempt in range(1, max_attempts + 1):
+    while attempt < max_attempts:
+        attempt += 1
         try:
             headers = add_bgg_auth_header({"User-Agent": BGG_USER_AGENT}, api_token)
 
@@ -330,11 +298,23 @@ async def fetch_bgg_collection(
 
                 if status == 202:
                     last_status = status
+                    tries, budget = attempt, max_attempts
+                    if queued_attempts is not None:
+                        attempt -= 1
+                        queued += 1
+                        tries, budget = queued, queued_attempts
+                        if queued >= queued_attempts:
+                            logger.warning(
+                                "Collection for %s still queued (202) after %d tries",
+                                username,
+                                queued,
+                            )
+                            return (None, status)
                     logger.info(
                         "Collection for %s is queued (202). Attempt %d/%d — retrying after 5s",
                         username,
-                        attempt,
-                        max_attempts,
+                        tries,
+                        budget,
                     )
                     await asyncio.sleep(5)
                     continue
@@ -547,7 +527,12 @@ async def process_bgg_users(
             await asyncio.sleep(request_delay)
         try:
             xml_data, status = await fetch_bgg_collection(
-                bgguser, logger, session, cookie_value=cookie_value, api_token=api_token
+                bgguser,
+                logger,
+                session,
+                cookie_value=cookie_value,
+                api_token=api_token,
+                queued_attempts=QUEUED_ATTEMPTS,
             )
 
             if status in (401, 403):

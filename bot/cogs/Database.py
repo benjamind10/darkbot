@@ -8,6 +8,7 @@ Handles database related commands.
 import discord
 import psycopg
 from discord.ext import commands
+from utils.boardgames import BGG_CREDIT_FOOTER
 from utils.discord_context import defer_if_interaction, send_for_context
 
 
@@ -231,6 +232,7 @@ class Database(commands.Cog):
                         inline=False,
                     )
                     game_count += 1
+                embed.set_footer(text=BGG_CREDIT_FOOTER)
                 await send_for_context(ctx, embed=embed)
                 self.bot.logger.info(
                     f"Embed sent for a chunk of games starting with '{letter}'. {game_count} games listed so far."

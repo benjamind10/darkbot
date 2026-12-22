@@ -11,17 +11,17 @@ from utils.boardgames import (
     BASE_URL,
     API2_BASE_URL,
     BGG_API_HEADERS,
-    BGG_BROWSER_HEADERS,
+    BGG_CREDIT_FOOTER,
     BGG_USER_AGENT,
-    HTML_BASE_URL,
+    QUEUED_ATTEMPTS,
     BGGAuthError,
     SET_BGG_PRIVATE_SQL,
     build_bgg_lookup_headers,
     fetch_bgg_collection,
     fetch_bgg_thing,
     search_bgg_games,
+    parse_bgg_error,
     parse_bgg_search,
-    parse_bgg_search_html,
     parse_bgg_thing,
     parse_bgg_collection,
     process_bgg_users,
@@ -279,6 +279,7 @@ async def test_bgg_collection_command_uses_api2_collection_xml(bot, mock_http_se
     embed = send.await_args.kwargs["embed"]
     assert embed.title == "Terraformer's BGG Collection (Page 1 of 1)"
     assert "Terraforming Mars (ID: 123" in embed.description
+    assert embed.footer.text == BGG_CREDIT_FOOTER
 
 
 def test_parse_bgg_collection_malformed_xml():
@@ -297,24 +298,6 @@ def test_parse_bgg_search_normalizes_api2_items():
 
     assert parse_bgg_search(xml_data) == [
         {"bggid": "13", "name": "Catan", "yearpublished": "1995"}
-    ]
-
-
-def test_parse_bgg_search_html_normalizes_search_page_items():
-    html_data = """
-    <div id='results_objectname1'>
-      <a href="/boardgame/1406/monopoly" class='primary'>Monopoly</a>
-      <span class='smallerfont dull'>(1935)</span>
-    </div>
-    <div id='results_objectname2'>
-      <a href="/boardgame/40398/monopoly-deal-card-game" class='primary'>Monopoly Deal Card Game</a>
-      <span class='smallerfont dull'>(2008)</span>
-    </div>
-    """
-
-    assert parse_bgg_search_html(html_data) == [
-        {"bggid": "1406", "name": "Monopoly", "yearpublished": "1935"},
-        {"bggid": "40398", "name": "Monopoly Deal Card Game", "yearpublished": "2008"},
     ]
 
 
@@ -421,10 +404,18 @@ async def test_search_boardgame_uses_api2_search(bot, mock_http_session, monkeyp
     embed = send.await_args.kwargs["embed"]
     assert embed.title == "**Catan**"
     assert "**Best Player Count:** 3" in embed.description
+    assert embed.footer.text == BGG_CREDIT_FOOTER
+
+
+def _recorded_requests(mocked):
+    recorded = []
+    for (method, url), calls in mocked.requests.items():
+        recorded.extend((method, str(url), call) for call in calls)
+    return recorded
 
 
 @pytest.mark.asyncio
-async def test_search_boardgame_falls_back_to_html_search_on_api2_401(
+async def test_search_boardgame_makes_one_request_on_search_401(
     bot, mock_http_session, monkeypatch
 ):
     from bot.cogs.BoardGames import BoardGames
@@ -432,66 +423,36 @@ async def test_search_boardgame_falls_back_to_html_search_on_api2_401(
     cog = BoardGames(bot)
     ctx = SimpleNamespace(interaction=None, send=AsyncMock())
     bot.logger = logging.getLogger("test")
-    bot.config = SimpleNamespace(services=SimpleNamespace(bgg_cookie=None, bgg_api_token=TEST_TOKEN))
-
-    seen_params = {}
-    seen_headers = {}
-    thing_params = {}
-
-    def _callback(url_obj, **kwargs):
-        seen_params.update(kwargs.get("params", {}))
-        seen_headers.update(kwargs.get("headers", {}))
-        return CallbackResult(
-            status=200,
-            body="""
-            <div id='results_objectname1'>
-              <a href="/boardgame/1406/monopoly" class='primary'>Monopoly</a>
-              <span class='smallerfont dull'>(1935)</span>
-            </div>
-            """,
-        )
-
-    def _thing_callback(url_obj, **kwargs):
-        thing_params.update(kwargs.get("params", {}))
-        return CallbackResult(
-            status=200,
-            body="""
-            <items>
-              <item type='boardgame' id='1406'>
-                <name type='primary' value='Monopoly' />
-                <yearpublished value='1935' />
-                <minage value='8' />
-                <statistics>
-                  <ratings>
-                    <usersrated value='999' />
-                    <average value='4.1234' />
-                  </ratings>
-                </statistics>
-                <poll name='suggested_numplayers'>
-                  <results numplayers='4'>
-                    <result value='Best' numvotes='15' />
-                  </results>
-                </poll>
-              </item>
-            </items>
-            """,
-        )
-
-    mock_http_session.mocked.get(re.compile(rf"^{re.escape(API2_BASE_URL)}search\?.*"), status=401)
-    mock_http_session.mocked.get(
-        re.compile(rf"^{re.escape(HTML_BASE_URL)}search/boardgame\?.*"), callback=_callback
+    bot.config = SimpleNamespace(
+        services=SimpleNamespace(bgg_cookie=None, bgg_api_token=TEST_TOKEN)
     )
-    mock_http_session.mocked.get(re.compile(rf"^{re.escape(API2_BASE_URL)}thing\?.*"), callback=_thing_callback)
+
+    mock_http_session.mocked.get(
+        re.compile(r"^https://boardgamegeek\.com/.*"), status=401, repeat=True
+    )
     send = AsyncMock()
     monkeypatch.setattr("bot.cogs.BoardGames.send_for_context", send)
 
     await cog.search_boardgame.callback(cog, ctx, search_query="Monopoly")
 
-    assert seen_params == {"q": "Monopoly"}
-    assert seen_headers == BGG_BROWSER_HEADERS
-    assert thing_params == {"id": "1406", "stats": 1}
-    embed = send.await_args.kwargs["embed"]
-    assert embed.title == "**Monopoly**"
+    recorded = _recorded_requests(mock_http_session.mocked)
+    assert len(recorded) == 1
+    assert recorded[0][1].startswith(f"{API2_BASE_URL}search")
+    send.assert_awaited_once_with(ctx, "Failed to retrieve search results from BGG.")
+
+
+@pytest.mark.asyncio
+async def test_search_bgg_games_returns_status_on_non_200(mock_http_session):
+    mock_http_session.mocked.get(
+        re.compile(r"^https://boardgamegeek\.com/.*"), status=401, repeat=True
+    )
+
+    result = await search_bgg_games(
+        mock_http_session.session, "Monopoly", logging.getLogger("test")
+    )
+
+    assert result == ([], "xml", 401)
+    assert len(_recorded_requests(mock_http_session.mocked)) == 1
 
 
 @pytest.mark.asyncio
@@ -513,7 +474,7 @@ async def test_search_boardgame_preserves_results_when_top_detail_lookup_fails(
                     {"bggid": "1406", "name": "Monopoly", "yearpublished": "1935"},
                     {"bggid": "13", "name": "Catan", "yearpublished": "1995"},
                 ],
-                "html",
+                "xml",
                 200,
             )
         ),
@@ -530,39 +491,8 @@ async def test_search_boardgame_preserves_results_when_top_detail_lookup_fails(
     embed = send.await_args.kwargs["embed"]
     assert embed.title == "Top 5 search results for 'Monopoly'"
     assert embed.fields[0].name == "Monopoly (1935)"
-    assert embed.footer.text == "Could not fetch details for the top result."
-
-
-@pytest.mark.asyncio
-async def test_search_bgg_games_returns_html_results_after_api2_401(mock_http_session):
-    html_params = {}
-
-    mock_http_session.mocked.get(re.compile(rf"^{re.escape(API2_BASE_URL)}search\?.*"), status=401)
-
-    def _html_callback(url_obj, **kwargs):
-        html_params.update(kwargs.get("params", {}))
-        return CallbackResult(
-            status=200,
-            body="""
-            <div id='results_objectname1'>
-              <a href=\"/boardgame/1406/monopoly\" class='primary'>Monopoly</a>
-              <span class='smallerfont dull'>(1935)</span>
-            </div>
-            """,
-        )
-
-    mock_http_session.mocked.get(
-        re.compile(rf"^{re.escape(HTML_BASE_URL)}search/boardgame\?.*"), callback=_html_callback
-    )
-
-    games, source, status = await search_bgg_games(
-        mock_http_session.session, "Monopoly", logging.getLogger("test")
-    )
-
-    assert status == 200
-    assert source == "html"
-    assert games[0]["bggid"] == "1406"
-    assert html_params == {"q": "Monopoly"}
+    assert embed.description == "Could not fetch details for the top result."
+    assert embed.footer.text == BGG_CREDIT_FOOTER
 
 
 @pytest.mark.asyncio
@@ -616,54 +546,37 @@ async def test_boardgame_info_uses_api2_thing(bot, mock_http_session, monkeypatc
     assert embed.title == "**Catan**"
     assert "**Published:** 1995" in embed.description
     assert "**Best Player Count:** 3" in embed.description
+    assert embed.footer.text == BGG_CREDIT_FOOTER
 
 
 @pytest.mark.asyncio
-async def test_boardgame_info_retries_with_cookie_on_401(bot, mock_http_session, monkeypatch):
+async def test_boardgame_info_makes_one_request_on_401_with_cookie(
+    bot, mock_http_session, monkeypatch
+):
     from bot.cogs.BoardGames import BoardGames
 
     cog = BoardGames(bot)
     ctx = SimpleNamespace(interaction=None, send=AsyncMock())
     bot.logger = logging.getLogger("test")
-    bot.config = SimpleNamespace(services=SimpleNamespace(bgg_cookie="bb=session-token", bgg_api_token=TEST_TOKEN))
+    bot.config = SimpleNamespace(
+        services=SimpleNamespace(bgg_cookie="bb=session-token", bgg_api_token=TEST_TOKEN)
+    )
 
     mock_http_session.mocked.get(
         re.compile(rf"^{re.escape(API2_BASE_URL)}thing\?.*"),
         status=401,
         body="Unauthorized",
+        repeat=True,
     )
-    mock_http_session.mocked.get(
-        re.compile(rf"^{re.escape(API2_BASE_URL)}thing\?.*"),
-        status=200,
-        body="""
-        <items>
-          <item type='boardgame' id='13'>
-            <name type='primary' value='Catan' />
-            <yearpublished value='1995' />
-            <minage value='10' />
-            <statistics>
-              <ratings>
-                <usersrated value='12345' />
-                <average value='7.1234' />
-              </ratings>
-            </statistics>
-            <poll name='suggested_numplayers'>
-              <results numplayers='3'>
-                <result value='Best' numvotes='42' />
-              </results>
-            </poll>
-          </item>
-        </items>
-        """,
-    )
-
     send = AsyncMock()
     monkeypatch.setattr("bot.cogs.BoardGames.send_for_context", send)
 
     await cog.boardgame_info.callback(cog, ctx, "13")
 
-    embed = send.await_args.kwargs["embed"]
-    assert embed.title == "**Catan**"
+    recorded = _recorded_requests(mock_http_session.mocked)
+    assert len(recorded) == 1
+    assert "Cookie" not in recorded[0][2].kwargs["headers"]
+    assert "Failed to retrieve game info for 13" in send.await_args.args[1]
 
 
 @pytest.mark.asyncio
@@ -732,45 +645,6 @@ async def test_fetch_bgg_thing_uses_public_request_shape(mock_http_session):
     assert game["name"] == "Catan"
     assert seen_params == {"id": game_id, "stats": 1}
     assert seen_headers == BGG_API_HEADERS
-
-
-@pytest.mark.asyncio
-async def test_fetch_bgg_thing_retries_once_with_cookie_on_401(mock_http_session):
-    game_id = "13"
-
-    mock_http_session.mocked.get(
-        re.compile(rf"^{re.escape(API2_BASE_URL)}thing\?.*"),
-        status=401,
-        body="Unauthorized",
-    )
-    mock_http_session.mocked.get(
-        re.compile(rf"^{re.escape(API2_BASE_URL)}thing\?.*"),
-        status=200,
-        body="""
-        <items>
-          <item type='boardgame' id='13'>
-            <name type='primary' value='Catan' />
-          </item>
-        </items>
-        """,
-    )
-
-    game, status = await fetch_bgg_thing(
-        mock_http_session.session,
-        game_id,
-        logging.getLogger("test"),
-        cookie_value="bb=session-token",
-    )
-
-    assert status == 200
-    assert game is not None
-    assert game["name"] == "Catan"
-    recorded = []
-    for calls in mock_http_session.mocked.requests.values():
-        recorded.extend(calls)
-    assert len(recorded) == 2
-    assert "Cookie" not in recorded[0].kwargs["headers"]
-    assert recorded[1].kwargs["headers"]["Cookie"] == "bb=session-token"
 
 
 @pytest.mark.asyncio
@@ -1115,3 +989,230 @@ async def test_fetch_bgg_collection_sends_bearer_token(mock_http_session):
     assert status == 200
     assert seen_headers["Authorization"] == "Bearer tok"
     assert "Cookie" not in seen_headers
+
+
+INVALID_USER_BODY = (
+    "<?xml version='1.0' encoding='utf-8' standalone='yes'?>"
+    "<errors><error><message>Invalid username specified</message></error></errors>"
+)
+
+
+def _status_sequence(statuses, body="<items></items>"):
+    remaining = list(statuses)
+    calls = []
+
+    def _callback(url_obj, **kwargs):
+        calls.append(url_obj)
+        status = remaining.pop(0) if remaining else statuses[-1]
+        return CallbackResult(status=status, body=body if status == 200 else "Queued")
+
+    return _callback, calls
+
+
+def test_parse_bgg_error_reads_first_message():
+    assert parse_bgg_error(INVALID_USER_BODY) == "Invalid username specified"
+
+
+def test_parse_bgg_error_returns_none_without_errors_or_on_bad_xml():
+    assert parse_bgg_error("<items totalitems='0'/>") is None
+    assert parse_bgg_error("<errors><error>") is None
+
+
+@pytest.mark.asyncio
+async def test_fetch_bgg_collection_waits_out_queued_202s(mock_http_session, monkeypatch):
+    callback, calls = _status_sequence([202] * 6 + [200])
+    mock_http_session.mocked.get(_collection_url("Queued"), callback=callback, repeat=True)
+    sleep = AsyncMock()
+    monkeypatch.setattr("utils.boardgames.asyncio.sleep", sleep)
+
+    body, status = await fetch_bgg_collection(
+        "Queued",
+        logging.getLogger("test"),
+        mock_http_session.session,
+        queued_attempts=QUEUED_ATTEMPTS,
+    )
+
+    assert (body, status) == ("<items></items>", 200)
+    assert len(calls) == 7
+    assert [c.args[0] for c in sleep.await_args_list] == [5] * 6
+
+
+@pytest.mark.asyncio
+async def test_fetch_bgg_collection_gives_up_after_queued_budget(mock_http_session, monkeypatch):
+    callback, calls = _status_sequence([202])
+    mock_http_session.mocked.get(_collection_url("Queued"), callback=callback, repeat=True)
+    sleep = AsyncMock()
+    monkeypatch.setattr("utils.boardgames.asyncio.sleep", sleep)
+
+    result = await fetch_bgg_collection(
+        "Queued",
+        logging.getLogger("test"),
+        mock_http_session.session,
+        queued_attempts=QUEUED_ATTEMPTS,
+    )
+
+    assert result == (None, 202)
+    assert len(calls) == QUEUED_ATTEMPTS == 7
+    assert [c.args[0] for c in sleep.await_args_list] == [5] * 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "delay"), [(429, 2.0), (503, 2.0)])
+async def test_fetch_bgg_collection_retryable_errors_ignore_queued_budget(
+    mock_http_session, monkeypatch, status, delay
+):
+    callback, calls = _status_sequence([status])
+    mock_http_session.mocked.get(_collection_url("Busy"), callback=callback, repeat=True)
+    sleep = AsyncMock()
+    monkeypatch.setattr("utils.boardgames.asyncio.sleep", sleep)
+
+    result = await fetch_bgg_collection(
+        "Busy",
+        logging.getLogger("test"),
+        mock_http_session.session,
+        max_attempts=2,
+        queued_attempts=QUEUED_ATTEMPTS,
+    )
+
+    assert result == (None, status)
+    assert len(calls) == 2
+    assert [c.args[0] for c in sleep.await_args_list] == [delay, delay**2]
+
+
+@pytest.mark.asyncio
+async def test_bgg_collection_command_reports_unknown_user(bot, mock_http_session, monkeypatch):
+    from bot.cogs.BoardGames import BoardGames
+
+    bot.config = SimpleNamespace(
+        services=SimpleNamespace(bgg_cookie=None, bgg_api_token=TEST_TOKEN)
+    )
+    cog = BoardGames(bot)
+    ctx = SimpleNamespace(interaction=None)
+    mock_http_session.mocked.get(_collection_url("NoSuchUser"), status=200, body=INVALID_USER_BODY)
+    send = AsyncMock()
+    monkeypatch.setattr("bot.cogs.BoardGames.send_for_context", send)
+
+    await cog.bgg_collection.callback(cog, ctx, "NoSuchUser")
+
+    send.assert_awaited_once_with(ctx, "BGG has no user named NoSuchUser.")
+
+
+@pytest.mark.asyncio
+async def test_bgg_collection_command_reports_other_bgg_error(bot, mock_http_session, monkeypatch):
+    from bot.cogs.BoardGames import BoardGames
+
+    bot.config = SimpleNamespace(
+        services=SimpleNamespace(bgg_cookie=None, bgg_api_token=TEST_TOKEN)
+    )
+    cog = BoardGames(bot)
+    ctx = SimpleNamespace(interaction=None)
+    mock_http_session.mocked.get(
+        _collection_url("Someone"),
+        status=200,
+        body="<errors><error><message>Rate limit exceeded</message></error></errors>",
+    )
+    send = AsyncMock()
+    monkeypatch.setattr("bot.cogs.BoardGames.send_for_context", send)
+
+    await cog.bgg_collection.callback(cog, ctx, "Someone")
+
+    send.assert_awaited_once_with(ctx, "BGG returned an error: Rate limit exceeded")
+
+
+@pytest.mark.asyncio
+async def test_bgg_collection_command_reports_empty_collection(bot, mock_http_session, monkeypatch):
+    from bot.cogs.BoardGames import BoardGames
+
+    bot.config = SimpleNamespace(
+        services=SimpleNamespace(bgg_cookie=None, bgg_api_token=TEST_TOKEN)
+    )
+    cog = BoardGames(bot)
+    ctx = SimpleNamespace(interaction=None)
+    mock_http_session.mocked.get(
+        _collection_url("EmptyShelf"), status=200, body='<items totalitems="0"/>'
+    )
+    send = AsyncMock()
+    monkeypatch.setattr("bot.cogs.BoardGames.send_for_context", send)
+
+    await cog.bgg_collection.callback(cog, ctx, "EmptyShelf")
+
+    send.assert_awaited_once_with(ctx, "EmptyShelf's collection has no board games.")
+
+
+@pytest.mark.asyncio
+async def test_bgg_collection_command_uses_queued_budget(bot, monkeypatch):
+    from bot.cogs.BoardGames import BoardGames
+
+    bot.config = SimpleNamespace(
+        services=SimpleNamespace(bgg_cookie=None, bgg_api_token=TEST_TOKEN)
+    )
+    cog = BoardGames(bot)
+    fetch = AsyncMock(return_value=(None, 202))
+    monkeypatch.setattr("bot.cogs.BoardGames.bg_utils.fetch_bgg_collection", fetch)
+    monkeypatch.setattr("bot.cogs.BoardGames.send_for_context", AsyncMock())
+
+    await cog.bgg_collection.callback(cog, SimpleNamespace(interaction=None), "Queued")
+
+    assert fetch.await_args.kwargs["queued_attempts"] == QUEUED_ATTEMPTS
+
+
+@pytest.mark.asyncio
+async def test_process_bgg_users_counts_unknown_user_failed_with_queued_budget(
+    mock_db_pool, mock_http_session, monkeypatch
+):
+    mock_http_session.mocked.get(_collection_url("NoSuchUser"), status=200, body=INVALID_USER_BODY)
+    cursor = mock_db_pool.connection_obj.cursor.return_value.__aenter__.return_value
+    cursor.fetchall.return_value = [(3, "NoSuchUser")]
+    called = _capture_private_marks(monkeypatch)
+    fetch_kwargs = {}
+    real_fetch = fetch_bgg_collection
+
+    async def _spy(*args, **kwargs):
+        fetch_kwargs.update(kwargs)
+        return await real_fetch(*args, **kwargs)
+
+    monkeypatch.setattr("utils.boardgames.fetch_bgg_collection", _spy)
+
+    summary = await process_bgg_users(
+        mock_db_pool,
+        mock_http_session.session,
+        logging.getLogger("test"),
+        api_token=TEST_TOKEN,
+        request_delay=0,
+    )
+
+    assert summary["failed"] == 1 and summary["synced"] == 0
+    assert called == []
+    assert fetch_kwargs["queued_attempts"] == QUEUED_ATTEMPTS
+
+
+@pytest.mark.asyncio
+async def test_backfill_keeps_one_queued_attempt(mock_db_pool, monkeypatch):
+    from bot.scripts.backfill_bgg_private import _check_user_and_mark
+
+    fetch = AsyncMock(return_value=(None, 202))
+    monkeypatch.setattr("bot.scripts.backfill_bgg_private.fetch_bgg_collection", fetch)
+
+    result = await _check_user_and_mark(
+        mock_db_pool.connection_obj, AsyncMock(), 7, "Queued", api_token=TEST_TOKEN
+    )
+
+    assert result == (7, "Queued", 202, False)
+    assert fetch.await_args.kwargs["queued_attempts"] == 1
+
+
+@pytest.mark.asyncio
+async def test_listboardgames_embed_credits_bgg(bot, monkeypatch):
+    from bot.cogs.Database import Database
+
+    cog = Database(bot)
+    row = (1, 2, "Ben", "Catan", 13, 7.1, *([None] * 9), 3, 4, 90, 12)
+    cursor = bot.db_pool.connection_obj.cursor.return_value.__aenter__.return_value
+    cursor.fetchall.return_value = [row]
+    send = AsyncMock()
+    monkeypatch.setattr("bot.cogs.Database.send_for_context", send)
+
+    await cog.list_board_games.callback(cog, SimpleNamespace(interaction=None), "c")
+
+    embed = send.await_args.kwargs["embed"]
+    assert embed.footer.text == BGG_CREDIT_FOOTER
