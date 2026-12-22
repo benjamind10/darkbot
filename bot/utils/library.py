@@ -1,5 +1,8 @@
 """Read-only queries over the community board game library stored in Postgres."""
 
+from dataclasses import dataclass
+from typing import Literal
+
 # Members can store different editions' titles for one game, so owners are matched by id.
 # Parameters: (name pattern, game limit). Rows: (bggid, name, owner, total games).
 OWNERS_SQL = """
@@ -27,10 +30,14 @@ ORDER BY g.pos, o.owner;
 # Members' rows can differ: a game is an expansion when any member's row says so, and
 # lists put the games most members own first, then the best BGG rating.
 
-# Parameters: (players, players, max minutes or NULL, max minutes or NULL,
-# max minutes or NULL, game limit).
+# fits_facts and fits_time are TRUE, FALSE, or NULL when no known value rules the game out but
+# a needed one is missing. A game with no bgg_games row has every fact NULL. The CASE around
+# each unnest keeps such a game NULL: unnest(NULL) has no rows, so EXISTS alone would say FALSE.
+
+# Parameters: players, max_minutes (or NULL), limit, and those of _filter_params.
 # Rows: (bggid, name, minplayers, maxplayers, maxplaytime, owner, total games,
-# games left out because their play time is unknown). BGG reports an unknown play time as 0.
+# games left out because their play time is unknown, games left out because a fact is unknown).
+# BGG reports an unknown play time as 0.
 PLAYABLE_SQL = """
 WITH facts AS (
     SELECT bggid, coalesce(bool_or(isexpansion), FALSE) AS isexpansion, max(bggrating) AS rating
@@ -45,7 +52,7 @@ owned AS (
     JOIN facts ON facts.bggid = bg.bggid AND NOT facts.isexpansion
     WHERE bg.own = TRUE AND u.bgguser IS NOT NULL AND u.isenabled = TRUE
       AND bg.maxplayers > 0
-      AND bg.minplayers <= %s::integer AND bg.maxplayers >= %s::integer
+      AND bg.minplayers <= %(players)s::integer AND bg.maxplayers >= %(players)s::integer
 ),
 games AS (
     SELECT bggid, min(name) AS name, min(minplayers) AS minplayers,
@@ -54,21 +61,42 @@ games AS (
     FROM owned
     GROUP BY bggid
 ),
-fitting AS (
+judged AS (
     SELECT g.*,
+           (%(max_minutes)s::integer IS NULL
+            OR g.maxplaytime <= %(max_minutes)s::integer) AS fits_time,
+           (%(max_weight)s::float8 IS NULL OR b.weight <= %(max_weight)s::float8)
+           AND (NOT %(best)s::boolean OR CASE
+               WHEN b.bestplayers LIKE '%%+'
+               THEN rtrim(b.bestplayers, '+')::integer < %(players)s::integer
+               ELSE b.bestplayers = %(players)s::text
+           END)
+           AND (%(category)s::text IS NULL OR CASE WHEN b.categories IS NOT NULL THEN EXISTS (
+               SELECT 1 FROM unnest(b.categories) tag WHERE tag ILIKE %(category)s::text
+           ) END)
+           AND (%(mechanic)s::text IS NULL OR CASE WHEN b.mechanics IS NOT NULL THEN EXISTS (
+               SELECT 1 FROM unnest(b.mechanics) tag WHERE tag ILIKE %(mechanic)s::text
+           ) END) AS fits_facts
+    FROM games g
+    LEFT JOIN bgg_games b ON b.bggid = g.bggid
+),
+fitting AS (
+    SELECT j.*,
            row_number() OVER (
-               ORDER BY g.owners DESC, g.rating DESC NULLS LAST, g.name, g.bggid
+               ORDER BY j.owners DESC, j.rating DESC NULLS LAST, j.name, j.bggid
            ) AS pos,
            count(*) OVER () AS total
-    FROM games g
-    WHERE %s::integer IS NULL OR g.maxplaytime <= %s::integer
+    FROM judged j
+    WHERE j.fits_time AND j.fits_facts
 )
 SELECT f.bggid, f.name, f.minplayers, f.maxplayers, f.maxplaytime, o.owner, f.total,
-       (SELECT count(*) FROM games
-        WHERE %s::integer IS NOT NULL AND maxplaytime IS NULL) AS unknown_playtime
+       (SELECT count(*) FROM judged
+        WHERE fits_time IS NULL AND fits_facts IS NOT FALSE) AS unknown_playtime,
+       (SELECT count(*) FROM judged
+        WHERE fits_time AND fits_facts IS NULL) AS unknown_facts
 FROM fitting f
 JOIN owned o ON o.bggid = f.bggid
-WHERE f.pos <= %s
+WHERE f.pos <= %(limit)s
 ORDER BY f.pos, o.owner;
 """
 
@@ -79,8 +107,10 @@ FROM users
 WHERE discorduser = ANY(%s::bigint[]) AND bgguser IS NOT NULL AND isenabled = TRUE;
 """
 
-# Parameters: (users.id values as a list, head count, head count, game limit).
-# Rows: (bggid, name, minplayers, maxplayers, owner, total games).
+# Parameters: user_ids (users.id values as a list), head_count, limit, and those of
+# _filter_params.
+# Rows: (bggid, name, minplayers, maxplayers, owner, total games, games left out because a
+# fact is unknown).
 EVENT_GAMES_SQL = """
 WITH facts AS (
     SELECT bggid, coalesce(bool_or(isexpansion), FALSE) AS isexpansion, max(bggrating) AS rating
@@ -92,24 +122,49 @@ owned AS (
     FROM boardgames bg
     JOIN users u ON u.id = bg.userid
     JOIN facts ON facts.bggid = bg.bggid AND NOT facts.isexpansion
-    WHERE bg.own = TRUE AND bg.userid = ANY(%s::integer[])
+    WHERE bg.own = TRUE AND bg.userid = ANY(%(user_ids)s::integer[])
       AND bg.maxplayers > 0
-      AND bg.minplayers <= %s::integer AND bg.maxplayers >= %s::integer
+      AND bg.minplayers <= %(head_count)s::integer
+      AND bg.maxplayers >= %(head_count)s::integer
 ),
 games AS (
     SELECT bggid, min(name) AS name, min(minplayers) AS minplayers, max(maxplayers) AS maxplayers,
-           row_number() OVER (
-               ORDER BY count(*) DESC, max(rating) DESC NULLS LAST, min(name), bggid
-           ) AS pos,
-           count(*) OVER () AS total
+           count(*) AS owners, max(rating) AS rating
     FROM owned
     GROUP BY bggid
+),
+judged AS (
+    SELECT g.*,
+           (%(max_weight)s::float8 IS NULL OR b.weight <= %(max_weight)s::float8)
+           AND (NOT %(best)s::boolean OR CASE
+               WHEN b.bestplayers LIKE '%%+'
+               THEN rtrim(b.bestplayers, '+')::integer < %(head_count)s::integer
+               ELSE b.bestplayers = %(head_count)s::text
+           END)
+           AND (%(category)s::text IS NULL OR CASE WHEN b.categories IS NOT NULL THEN EXISTS (
+               SELECT 1 FROM unnest(b.categories) tag WHERE tag ILIKE %(category)s::text
+           ) END)
+           AND (%(mechanic)s::text IS NULL OR CASE WHEN b.mechanics IS NOT NULL THEN EXISTS (
+               SELECT 1 FROM unnest(b.mechanics) tag WHERE tag ILIKE %(mechanic)s::text
+           ) END) AS fits_facts
+    FROM games g
+    LEFT JOIN bgg_games b ON b.bggid = g.bggid
+),
+fitting AS (
+    SELECT j.*,
+           row_number() OVER (
+               ORDER BY j.owners DESC, j.rating DESC NULLS LAST, j.name, j.bggid
+           ) AS pos,
+           count(*) OVER () AS total
+    FROM judged j
+    WHERE j.fits_facts
 )
-SELECT g.bggid, g.name, g.minplayers, g.maxplayers, o.owner, g.total
-FROM games g
-JOIN owned o ON o.bggid = g.bggid
-WHERE g.pos <= %s
-ORDER BY g.pos, o.owner;
+SELECT f.bggid, f.name, f.minplayers, f.maxplayers, o.owner, f.total,
+       (SELECT count(*) FROM judged WHERE fits_facts IS NULL) AS unknown_facts
+FROM fitting f
+JOIN owned o ON o.bggid = f.bggid
+WHERE f.pos <= %(limit)s
+ORDER BY f.pos, o.owner;
 """
 
 # The name shown is one that matched, because members can store different titles for one game.
@@ -127,6 +182,40 @@ ORDER BY bool_or(bg.name ILIKE %(starts)s) DESC, count(*) DESC, 2, bg.bggid
 LIMIT %(limit)s;
 """
 
+# Parameters: kind ("categories" or "mechanics"), starts (prefix pattern), contains (pattern),
+# limit. Rows: (name).
+SUGGEST_TAGS_SQL = """
+SELECT tag
+FROM bgg_games b
+CROSS JOIN LATERAL unnest(
+    CASE %(kind)s::text WHEN 'categories' THEN b.categories ELSE b.mechanics END
+) AS tag
+WHERE tag ILIKE %(contains)s
+  AND EXISTS (
+      SELECT 1
+      FROM boardgames bg
+      JOIN users u ON u.id = bg.userid
+      WHERE bg.bggid = b.bggid
+        AND bg.own = TRUE AND u.bgguser IS NOT NULL AND u.isenabled = TRUE
+  )
+GROUP BY tag
+ORDER BY (tag ILIKE %(starts)s) DESC, count(*) DESC, tag
+LIMIT %(limit)s;
+"""
+
+
+@dataclass(frozen=True)
+class PickFilters:
+    """Extra conditions on a list of games. The defaults let every game through."""
+
+    max_weight: float | None = None
+    best: bool = False
+    category: str | None = None
+    mechanic: str | None = None
+
+
+NO_FILTERS = PickFilters()
+
 
 def _escape_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -134,6 +223,15 @@ def _escape_like(text: str) -> str:
 
 def _like_pattern(text: str) -> str:
     return f"%{_escape_like(text)}%"
+
+
+def _filter_params(filters: PickFilters) -> dict:
+    return {
+        "max_weight": filters.max_weight,
+        "best": filters.best,
+        "category": _like_pattern(filters.category) if filters.category else None,
+        "mechanic": _like_pattern(filters.mechanic) if filters.mechanic else None,
+    }
 
 
 async def _fetch(db_pool, sql: str, params: tuple | dict) -> list:
@@ -177,17 +275,27 @@ async def find_owners(db_pool, game_query: str, limit: int = 25) -> list[dict]:
 
 
 async def find_playable(
-    db_pool, players: int, max_minutes: int | None = None, limit: int = 25
+    db_pool,
+    players: int,
+    max_minutes: int | None = None,
+    limit: int = 25,
+    filters: PickFilters = NO_FILTERS,
 ) -> list[dict]:
-    """Owned games that fit the player count (and play time, when given).
+    """Owned games that fit the player count (and the play time and filters, when given).
 
-    Each entry also carries "total" (games that fit before the limit) and
-    "unknown_playtime" (games left out because their play time is not known).
+    Each entry also carries "total" (games that fit before the limit), "unknown_playtime"
+    (games left out because their play time is not known) and "unknown_facts" (games left out
+    because a fact the filters need is not known). No game is in both counts.
     """
-    params = (players, players, max_minutes, max_minutes, max_minutes, limit)
+    params = {
+        "players": players,
+        "max_minutes": max_minutes,
+        "limit": limit,
+        **_filter_params(filters),
+    }
     rows = await _fetch(db_pool, PLAYABLE_SQL, params)
     entries = _group(rows, 5, ("minplayers", "maxplayers", "maxplaytime"))
-    return _add_trailing(entries, rows, 6, ("total", "unknown_playtime"))
+    return _add_trailing(entries, rows, 6, ("total", "unknown_playtime", "unknown_facts"))
 
 
 async def linked_members(db_pool, discord_ids: list[int]) -> dict[int, dict]:
@@ -197,15 +305,26 @@ async def linked_members(db_pool, discord_ids: list[int]) -> dict[int, dict]:
 
 
 async def find_event_games(
-    db_pool, user_ids: list[int], head_count: int, limit: int = 25
+    db_pool,
+    user_ids: list[int],
+    head_count: int,
+    limit: int = 25,
+    filters: PickFilters = NO_FILTERS,
 ) -> list[dict]:
-    """Games owned by the given users that fit the head count, each with its owners.
+    """Games owned by the given users that fit the head count and filters, with their owners.
 
-    Each entry also carries "total": how many games fit before the limit.
+    Each entry also carries "total" (games that fit before the limit) and "unknown_facts"
+    (games left out because a fact the filters need is not known).
     """
-    params = (list(user_ids), head_count, head_count, limit)
+    params = {
+        "user_ids": list(user_ids),
+        "head_count": head_count,
+        "limit": limit,
+        **_filter_params(filters),
+    }
     rows = await _fetch(db_pool, EVENT_GAMES_SQL, params)
-    return _add_trailing(_group(rows, 4, ("minplayers", "maxplayers")), rows, 5, ("total",))
+    entries = _group(rows, 4, ("minplayers", "maxplayers"))
+    return _add_trailing(entries, rows, 5, ("total", "unknown_facts"))
 
 
 async def suggest_games(db_pool, text: str, limit: int = 25) -> list[dict]:
@@ -216,3 +335,19 @@ async def suggest_games(db_pool, text: str, limit: int = 25) -> list[dict]:
     params = {"starts": f"{_escape_like(text)}%", "contains": _like_pattern(text), "limit": limit}
     rows = await _fetch(db_pool, SUGGEST_GAMES_SQL, params)
     return [{"name": row[1], "bggid": row[0]} for row in rows]
+
+
+async def suggest_tags(
+    db_pool, kind: Literal["categories", "mechanics"], text: str, limit: int = 25
+) -> list[str]:
+    """Categories or mechanics of owned games whose name contains the text.
+
+    Names that start with the text come first, then those most games have.
+    """
+    params = {
+        "kind": kind,
+        "starts": f"{_escape_like(text)}%",
+        "contains": _like_pattern(text),
+        "limit": limit,
+    }
+    return [row[0] for row in await _fetch(db_pool, SUGGEST_TAGS_SQL, params)]

@@ -23,8 +23,8 @@ All commands support both prefix (`!`) and slash (`/`) syntax.
 | `bglink <bgg_username>` | Link your own BGG account. BGG must confirm the name, and a name already linked to another member is refused. Your collection is stored straight away. |
 | `bgunlink` | Unlink your BGG account and delete your stored games. |
 | `bgowners <game>` | Who in the community owns a game whose name contains `<game>`. |
-| `bgplayable <players> [minutes]` | Owned games that support `<players>`, and with `[minutes]` only those whose longest play time fits. Shows the top 25: most owned first, then best BGG rating. Expansions are left out. |
-| `eventgames <event_id>` | For a Discord scheduled event: counts the interested members (bots not counted), lists the games owned by interested linked members that support that head count with each owner (top 25, ordered like `bgplayable`, no expansions), and names interested members who have no link. Server only. |
+| `bgplayable <players> [minutes] [filters]` | Owned games that support `<players>`, and with `[minutes]` only those whose longest play time fits. Shows the top 25: most owned first, then best BGG rating. Expansions are left out. |
+| `eventgames <event_id> [filters]` | For a Discord scheduled event: counts the interested members (bots not counted), lists the games owned by interested linked members that support that head count with each owner (top 25, ordered like `bgplayable`, no expansions), and names interested members who have no link. Server only. |
 | `bgsearch <query>` | Search BGG and show the best match (exact title first, then most rated) plus up to four other matches. Misspelled titles fall back to the closest names. |
 | `bginfo <bgg_id>` | Show a card for one game: cover, players, play time, complexity and a link to its BGG page. Library games are answered from the stored facts; other games are looked up on BGG. |
 | `bggcollection <bgg_username>` | Show a BGG user's collection live from BGG. |
@@ -40,8 +40,28 @@ All commands support both prefix (`!`) and slash (`/`) syntax.
 request. Games come from members who are linked and enabled, and only games marked as owned are
 counted. Results show up to 25 games and say when more matched (`showing 25 of 30`).
 
+`bgplayable` and `eventgames` take these filters, in this order after their other options. They use
+the stored game facts:
+
+| Filter | Keeps |
+|--------|-------|
+| `max_weight` | Games whose complexity is at most this, from 1 (light) to 5 (heavy) |
+| `best` | Games most voters call best at `<players>`, or at the event's head count |
+| `category` | Games with a BGG category whose name contains this text, such as `Economic` |
+| `mechanic` | Games with a BGG mechanic whose name contains this text, such as `Dice Rolling` |
+
+With the prefix, put names of several words in quotes:
+`!bgplayable 4 60 2.5 yes Economic "Dice Rolling"`. A game that might fit but lacks a fact the filters need is left out, and the reply says
+how many were. When nothing fits, it only says that such games are not included.
+
+Both replies have a **Pick one** button that anyone may click: it draws one of the listed games and
+posts its card. `eventgames` also has **Start vote** when at least 2 games fit. Only the member who
+ran the command may click it. It posts a Discord poll of the first 5 games that allows several
+answers and runs for 24 hours. Each list can start one poll. The bot needs the **Create Polls**
+permission in the channel.
+
 Lists longer than one page arrive as one message with **Previous** and **Next** buttons. Anyone may
-turn the pages. The buttons are disabled 10 minutes after the last click. Buttons sent before the
+turn the pages. All buttons are disabled 10 minutes after the last click. Buttons sent before the
 bot restarted stay visible but no longer work; run the command again.
 
 With slash commands, Discord suggests values while you type:
@@ -51,11 +71,12 @@ With slash commands, Discord suggests values while you type:
 | `bgowners` `game` | Names of games in the community library |
 | `bginfo` `game_id` | The same games by name; picking one fills in its BGG ID |
 | `eventgames` `event_id` | The server's scheduled and active events, soonest first |
+| `bgplayable` and `eventgames` `category`, `mechanic` | Categories and mechanics of games in the community library |
 
 Suggestions show up to 25 matches. For games, names that start with the typed text come first, then
-the most owned. You can still type any other value, and prefix commands work without suggestions.
-If the database fails or takes longer than 2 seconds, no games are suggested and a warning is
-logged.
+the most owned. Categories and mechanics work the same way, with those most games have first.
+You can still type any other value, and prefix commands work without suggestions. If the database
+fails or takes longer than 2 seconds, nothing is suggested and a warning is logged.
 
 `bgplayable` with minutes leaves out games whose play time is not known yet, and says how many it
 left out. Play times fill in at the next daily sync.

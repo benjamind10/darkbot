@@ -16,13 +16,16 @@ from utils.bgg_search import find_bgg_games
 from utils.discord_context import defer_if_interaction, send_for_context
 from utils.game_facts import refresh_game_facts, stored_game_facts
 from utils.library import (
+    PickFilters,
     find_event_games,
     find_owners,
     find_playable,
     linked_members,
     suggest_games,
+    suggest_tags,
 )
 from utils.pager import PagerView
+from utils.picks import PicksView
 
 
 class BoardGames(commands.Cog):
@@ -228,21 +231,29 @@ class BoardGames(commands.Cog):
     # Discord drops suggestions that take longer than 3 seconds.
     SUGGEST_TIMEOUT = 2.0
 
-    async def _suggested_games(self, text: str) -> list[dict]:
-        """Library games matching the text, or none when the database fails or is slow."""
-        query = asyncio.create_task(suggest_games(self.bot.db_pool, text, self.MAX_CHOICES))
+    async def _suggestions(self, search) -> list:
+        """What the database search finds, or nothing when it fails or is slow."""
+        query = asyncio.create_task(search)
         # Not asyncio.timeout: it waits for the cancelled query to clean up, which can take
         # longer than Discord allows when the database hangs.
         done, _ = await asyncio.wait({query}, timeout=self.SUGGEST_TIMEOUT)
         if not done:
             query.cancel()
-            self.bot.logger.warning("Game suggestions: no answer from the database in time")
+            self.bot.logger.warning("Suggestions: no answer from the database in time")
             return []
         try:
             return query.result()
         except Exception as e:
-            self.bot.logger.warning("Game suggestions failed: %r", e)
+            self.bot.logger.warning("Suggestions failed: %r", e)
             return []
+
+    async def _suggested_games(self, text: str) -> list[dict]:
+        return await self._suggestions(suggest_games(self.bot.db_pool, text, self.MAX_CHOICES))
+
+    async def _suggested_tags(self, kind, text: str) -> list[app_commands.Choice[str]]:
+        tags = await self._suggestions(suggest_tags(self.bot.db_pool, kind, text, self.MAX_CHOICES))
+        names = [self._choice_text(tag) for tag in tags]
+        return [app_commands.Choice(name=name, value=name) for name in names]
 
     def _choice_text(self, text: str) -> str:
         return text[: self.MAX_CHOICE_LENGTH].rstrip()
@@ -624,11 +635,82 @@ class BoardGames(commands.Cog):
         names = dict.fromkeys(self._choice_text(game["name"]) for game in games)
         return [app_commands.Choice(name=name, value=name) for name in names]
 
+    MAX_FILTER_TEXT = 100
+    MISSING_DETAILS_NOTE = " Games without stored details are not included."
+
+    async def _pick_filters(self, ctx, max_weight, best, category, mechanic) -> PickFilters | None:
+        """The filters to use, or None after telling the member what is wrong with them."""
+        if max_weight is not None and not 1 <= max_weight <= 5:
+            await send_for_context(ctx, "The highest complexity must be from 1 to 5.")
+            return None
+        return PickFilters(
+            max_weight=max_weight,
+            best=best,
+            category=(category or "").strip() or None,
+            mechanic=(mechanic or "").strip() or None,
+        )
+
+    def _filters_text(self, filters: PickFilters, count: int) -> str:
+        parts = []
+        if filters.max_weight is not None:
+            parts.append(f"complexity up to {filters.max_weight:g}")
+        if filters.best:
+            parts.append(f"best with {count}")
+        if filters.category:
+            parts.append(f"category '{filters.category[: self.MAX_FILTER_TEXT]}'")
+        if filters.mechanic:
+            parts.append(f"mechanic '{filters.mechanic[: self.MAX_FILTER_TEXT]}'")
+        return ", ".join(parts)
+
+    @staticmethod
+    def _filter_lines(filters_text: str, unknown_facts: int) -> list[str]:
+        lines = []
+        if filters_text:
+            lines.append(f"**Filters:** {filters_text}")
+        if unknown_facts:
+            lines.append(
+                f"*Games left out because we do not have the details these filters need: "
+                f"{unknown_facts} (details arrive with the daily sync).*"
+            )
+        return lines
+
+    async def _pick_card(self, game) -> discord.Embed:
+        """The stored card of a listed game, or its name and owners when there is none."""
+        try:
+            facts = await stored_game_facts(self.bot.db_pool, [game["bggid"]])
+            missing = "Its details arrive with the daily sync."
+        except Exception as e:
+            self.bot.logger.exception(f"Error reading stored facts for {game['bggid']}: {e}")
+            facts = {}
+            missing = "Its details could not be read right now."
+
+        stored = facts.get(str(game["bggid"]))
+        if stored is not None:
+            return self._build_bgg_info_embed(stored)
+
+        embed = discord.Embed(
+            color=self.bot.embed_color,
+            title=f"**{game['name'][:250]}**",
+            url=f"{bg_utils.GAME_PAGE_URL}{game['bggid']}",
+            description=f"**Owned by:** {', '.join(game['owners'])[:3900]}\n{missing}",
+        )
+        embed.set_footer(text=bg_utils.BGG_CREDIT_FOOTER)
+        return embed
+
     @commands.hybrid_command(
         name="bgplayable",
         help="List community games for N players, optionally within M minutes. Example: !bgplayable 4 60",
     )
-    async def bg_playable(self, ctx, players: int, minutes: int | None = None):
+    async def bg_playable(
+        self,
+        ctx,
+        players: int,
+        minutes: int | None = None,
+        max_weight: float | None = None,
+        best: bool = False,
+        category: str | None = None,
+        mechanic: str | None = None,
+    ):
         """
         Lists owned games that support the player count and fit the play time.
 
@@ -636,6 +718,10 @@ class BoardGames(commands.Cog):
             ctx (commands.Context): The command context.
             players (int): Number of players.
             minutes (int | None): Longest play time in minutes.
+            max_weight (float | None): Highest complexity, from 1 (light) to 5 (heavy).
+            best (bool): Only games most voters call best at this player count.
+            category (str | None): Part of a BGG category, for example Economic.
+            mechanic (str | None): Part of a BGG mechanic, for example Dice Rolling.
         """
         if ctx.interaction and not ctx.interaction.response.is_done():
             await defer_if_interaction(ctx)
@@ -644,22 +730,30 @@ class BoardGames(commands.Cog):
             await send_for_context(ctx, "Players and minutes must be at least 1.")
             return
 
+        filters = await self._pick_filters(ctx, max_weight, best, category, mechanic)
+        if filters is None:
+            return
+
         try:
-            games = await find_playable(self.bot.db_pool, players, minutes)
+            games = await find_playable(self.bot.db_pool, players, minutes, filters=filters)
         except Exception as e:
             self.bot.logger.exception(f"Error finding games for {players} players: {e}")
             await send_for_context(ctx, self.LIBRARY_ERROR_MESSAGE)
             return
 
         within = f" within {minutes} minutes" if minutes is not None else ""
+        filters_text = self._filters_text(filters, players)
         if not games:
-            message = f"No game in the community library fits {players} players{within}."
+            wanted = f" ({filters_text})" if filters_text else ""
+            message = f"No game in the community library fits {players} players{within}{wanted}."
             if minutes is not None:
                 message += " Games with no known play time are not included."
+            if filters_text:
+                message += self.MISSING_DETAILS_NOTE
             await send_for_context(ctx, message)
             return
 
-        lines = []
+        lines = self._filter_lines(filters_text, games[0]["unknown_facts"])
         unknown = games[0]["unknown_playtime"]
         if unknown:
             lines.append(
@@ -675,8 +769,11 @@ class BoardGames(commands.Cog):
         title = (
             f"Games for {players} players{within}{self._shown_of(len(games), games[0]['total'])}"
         )
+        view = PicksView(
+            [], games, author_id=ctx.author.id, event_name=None, load_card=self._pick_card
+        )
         await self._send_paginated_embeds(
-            ctx, lines, title, self.bot.embed_color, **self.LIBRARY_PAGE
+            ctx, lines, title, self.bot.embed_color, view=view, **self.LIBRARY_PAGE
         )
 
     @staticmethod
@@ -701,16 +798,32 @@ class BoardGames(commands.Cog):
         help="List community games for an event's interested members. Example: !eventgames 12345",
     )
     @commands.guild_only()
-    async def event_games(self, ctx, event_id: str):
+    async def event_games(
+        self,
+        ctx,
+        event_id: str,
+        max_weight: float | None = None,
+        best: bool = False,
+        category: str | None = None,
+        mechanic: str | None = None,
+    ):
         """
         Lists games owned by a scheduled event's interested members that fit their head count.
 
         Args:
             ctx (commands.Context): The command context.
             event_id (str): The Discord scheduled event ID.
+            max_weight (float | None): Highest complexity, from 1 (light) to 5 (heavy).
+            best (bool): Only games most voters call best at the head count.
+            category (str | None): Part of a BGG category, for example Economic.
+            mechanic (str | None): Part of a BGG mechanic, for example Dice Rolling.
         """
         if ctx.interaction and not ctx.interaction.response.is_done():
             await defer_if_interaction(ctx)
+
+        filters = await self._pick_filters(ctx, max_weight, best, category, mechanic)
+        if filters is None:
+            return
 
         try:
             event = await ctx.guild.fetch_scheduled_event(int(event_id))
@@ -739,19 +852,36 @@ class BoardGames(commands.Cog):
             games = []
             if linked:
                 games = await find_event_games(
-                    self.bot.db_pool, [row["id"] for row in linked.values()], head_count
+                    self.bot.db_pool,
+                    [row["id"] for row in linked.values()],
+                    head_count,
+                    filters=filters,
                 )
         except Exception as e:
             self.bot.logger.exception(f"Error finding games for event {event_id}: {e}")
             await send_for_context(ctx, self.LIBRARY_ERROR_MESSAGE)
             return
 
+        view = None
+        filters_text = self._filters_text(filters, head_count)
         lines = [f"**{head_count} interested** (bots not counted)"]
         if not linked:
             lines.append("There are no linked members yet among them.")
         elif not games:
-            lines.append(f"No game owned by the interested members fits {head_count} players.")
+            wanted = f" ({filters_text})" if filters_text else ""
+            note = self.MISSING_DETAILS_NOTE if filters_text else ""
+            lines.append(
+                f"No game owned by the interested members fits {head_count} players{wanted}.{note}"
+            )
         else:
+            view = PicksView(
+                [],
+                games,
+                author_id=ctx.author.id,
+                event_name=event.name,
+                load_card=self._pick_card,
+            )
+            lines.extend(self._filter_lines(filters_text, games[0]["unknown_facts"]))
             shown = self._shown_of(len(games), games[0]["total"])
             lines.append(f"Games that fit, most owned first{shown}:")
             lines.extend(self._owners_line(g) for g in games)
@@ -765,7 +895,12 @@ class BoardGames(commands.Cog):
             lines.append(f"**Interested without a BGG link:** {names}. Use /bglink to add yours.")
 
         await self._send_paginated_embeds(
-            ctx, lines, f"Games for {event.name}", self.bot.embed_color, **self.LIBRARY_PAGE
+            ctx,
+            lines,
+            f"Games for {event.name}",
+            self.bot.embed_color,
+            view=view,
+            **self.LIBRARY_PAGE,
         )
 
     @event_games.autocomplete("event_id")
@@ -788,6 +923,22 @@ class BoardGames(commands.Cog):
             app_commands.Choice(name=self._choice_text(event.name), value=str(event.id))
             for event in events[: self.MAX_CHOICES]
         ]
+
+    @bg_playable.autocomplete("category")
+    @event_games.autocomplete("category")
+    async def suggest_categories(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        """Suggest the BGG categories of games in the community library."""
+        return await self._suggested_tags("categories", current)
+
+    @bg_playable.autocomplete("mechanic")
+    @event_games.autocomplete("mechanic")
+    async def suggest_mechanics(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        """Suggest the BGG mechanics of games in the community library."""
+        return await self._suggested_tags("mechanics", current)
 
     @commands.hybrid_command(
         name="manualbggupdate", help="Trigger manual BGG update for all users (owner only)."
