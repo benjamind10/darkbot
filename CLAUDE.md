@@ -56,7 +56,7 @@ Reusable bot, DB pool, Redis, and aiohttp/aioresponses fixtures live in `tests/c
 | Events | `Events.py` | Guild event creation, RSVP tracking |
 | Information | `Information.py` | Bot stats, ping, uptime, help, whois |
 | Utility | `Utility.py` | Crypto, weather, translation, polls, reminders |
-| BoardGames | `BoardGames.py` | BoardGameGeek search and collection, member BGG links, daily library sync, library commands (`bgowners`, `bgplayable`, `eventgames`, `bgtrades`, `bgsimilar`; queries in `utils/library.py`), BGG's hot list (`bghot`), game facts stored in `bgg_games` by the sync and shown by `bginfo` (`utils/game_facts.py`) |
+| BoardGames | `BoardGames.py` | BoardGameGeek search and collection, member BGG links, daily library sync, library commands (`bgowners`, `bgplayable`, `eventgames`, `bgtrades`, `bgsimilar`; queries in `utils/library.py`), BGG's hot list (`bghot`), member play stats from the sync (`bgstats`) and recent plays live from BGG (`bgplays`), game facts stored in `bgg_games` by the sync and shown by `bginfo` (`utils/game_facts.py`) |
 | Chatgpt | `Chatgpt.py` | OpenAI chat integration |
 | Database | `Database.py` | User management, SQL execution |
 | Mtg | `Mtg.py` | Magic: The Gathering card lookup |

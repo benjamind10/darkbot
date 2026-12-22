@@ -23,6 +23,7 @@ from utils.library import (
     find_similar,
     find_trades,
     linked_members,
+    member_play_stats,
     owners_by_game,
     resolve_library_game,
     suggest_games,
@@ -465,8 +466,8 @@ class BoardGames(commands.Cog):
             await send_for_context(ctx, "An error occurred during fetch.")
 
     VISIBILITY_NOTICE = (
-        "Your games, wishlist and trade list are visible to everyone in this server. "
-        "Use bgunlink to remove them."
+        "Your games, wishlist, trade list and logged plays are visible to everyone in this server. "
+        "Use bgunlink to stop this and delete your stored games."
     )
 
     @commands.hybrid_command(
@@ -1055,6 +1056,21 @@ class BoardGames(commands.Cog):
 
     bg_similar.autocomplete("game")(suggest_game_ids)
 
+    @staticmethod
+    def _no_answer_text(wanted: str, status: int | None) -> str:
+        """What to reply when BGG did not send the wanted list."""
+        if status == 429:
+            return (
+                "BoardGameGeek did not answer because it is limiting requests right now. "
+                "Try again in a minute."
+            )
+        if status in (401, 403):
+            return (
+                f"BoardGameGeek did not answer because it rejected the request ({status}); "
+                "the bot's BGG API token may be invalid or expired."
+            )
+        return f"BoardGameGeek did not answer with {wanted}. Try again later."
+
     HOT_PAGE = {"max_lines": 25, "max_length": 3900}
 
     @commands.hybrid_command(
@@ -1077,18 +1093,7 @@ class BoardGames(commands.Cog):
             self.bot.http_session, self.bot.logger, api_token=self._bgg_api_token()
         )
         if not games:
-            message = "BoardGameGeek did not answer with its hot list. Try again later."
-            if status == 429:
-                message = (
-                    "BoardGameGeek did not answer because it is limiting requests right now. "
-                    "Try again in a minute."
-                )
-            elif status in (401, 403):
-                message = (
-                    f"BoardGameGeek did not answer because it rejected the request ({status}); "
-                    "the bot's BGG API token may be invalid or expired."
-                )
-            await send_for_context(ctx, message)
+            await send_for_context(ctx, self._no_answer_text("its hot list", status))
             return
 
         title = "Hot games on BoardGameGeek"
@@ -1106,6 +1111,139 @@ class BoardGames(commands.Cog):
                 line += f" - **owned by {', '.join(owners[g['bggid']])}**"
             lines.append(line)
         await self._send_paginated_embeds(ctx, lines, title, self.bot.embed_color, **self.HOT_PAGE)
+
+    async def _linked_member(self, ctx, member) -> dict | None:
+        """The member's stored link, or None after telling the caller why there is none."""
+        try:
+            linked = await linked_members(self.bot.db_pool, [member.id])
+        except Exception as e:
+            self.bot.logger.exception(f"Error reading the BGG link of {member.id}: {e}")
+            await send_for_context(ctx, self.LIBRARY_ERROR_MESSAGE)
+            return None
+
+        if member.id not in linked:
+            await send_for_context(
+                ctx,
+                f"{member.display_name} has no BGG account linked. "
+                "Members can link their own with bglink.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return None
+        return linked[member.id]
+
+    # Without ignore_extra=False, a prefix command given a name it cannot find would drop the
+    # name and answer about the caller.
+    @commands.hybrid_command(
+        name="bgstats",
+        help="Show a member's most played games and owned games with no logged plays.",
+        ignore_extra=False,
+    )
+    @commands.guild_only()
+    async def bg_stats(self, ctx, member: discord.Member | None = None):
+        """
+        Shows a linked member's most played games and owned games with no logged plays.
+
+        Args:
+            ctx (commands.Context): The command context.
+            member (discord.Member | None): The member to show; the caller when not given.
+        """
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await defer_if_interaction(ctx)
+
+        member = member or ctx.author
+        link = await self._linked_member(ctx, member)
+        if link is None:
+            return
+
+        try:
+            stats = await member_play_stats(self.bot.db_pool, link["id"])
+        except Exception as e:
+            self.bot.logger.exception(f"Error reading the play stats of {member.id}: {e}")
+            await send_for_context(ctx, self.LIBRARY_ERROR_MESSAGE)
+            return
+
+        lines = []
+        if stats["most_played"]:
+            lines.append("**Most played**")
+            lines.extend(
+                f"{name}: {plays} {'play' if plays == 1 else 'plays'}"
+                for name, plays in stats["most_played"]
+            )
+        if stats["unplayed"]:
+            shown = self._shown_of(len(stats["unplayed"]), stats["unplayed_total"])
+            lines.append(f"**Owned with no logged plays**{shown}")
+            lines.extend(stats["unplayed"])
+        if not lines:
+            await send_for_context(
+                ctx,
+                f"There are no stored games with a known play count for {member.display_name}.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await self._send_paginated_embeds(
+            ctx,
+            lines,
+            f"{member.display_name}'s play stats",
+            self.bot.embed_color,
+            **self.LIBRARY_PAGE,
+        )
+
+    MAX_PLAYS_SHOWN = 25
+
+    @commands.hybrid_command(
+        name="bgplays",
+        help="Show a member's newest plays logged on BGG.",
+        ignore_extra=False,
+    )
+    @commands.guild_only()
+    async def bg_plays(self, ctx, member: discord.Member | None = None):
+        """
+        Shows a linked member's newest logged plays, live from BGG.
+
+        Args:
+            ctx (commands.Context): The command context.
+            member (discord.Member | None): The member to show; the caller when not given.
+        """
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await defer_if_interaction(ctx)
+
+        if not await self._ensure_bgg_token(ctx):
+            return
+
+        member = member or ctx.author
+        link = await self._linked_member(ctx, member)
+        if link is None:
+            return
+
+        result, status = await bg_utils.fetch_plays(
+            self.bot.http_session,
+            link["bgguser"],
+            self.bot.logger,
+            api_token=self._bgg_api_token(),
+        )
+        plays, total = result or ([], None)
+        if not plays:
+            message = self._no_answer_text(f"the plays of {member.display_name}", status)
+            if total == 0:
+                message = f"{member.display_name} has no logged plays on BGG."
+            await send_for_context(ctx, message, allowed_mentions=discord.AllowedMentions.none())
+            return
+
+        shown = plays[: self.MAX_PLAYS_SHOWN]
+        lines = []
+        for play in shown:
+            line = f"{play['date'] or 'Date unknown'}: **{play['name']}** (ID {play['bggid']})"
+            if play["quantity"] > 1:
+                line += f", {play['quantity']} times"
+            lines.append(line)
+        await self._send_paginated_embeds(
+            ctx,
+            lines,
+            f"{member.display_name}'s newest logged plays (showing {len(shown)} of {total})",
+            self.bot.embed_color,
+            **self.LIBRARY_PAGE,
+        )
 
     @commands.hybrid_command(
         name="manualbggupdate", help="Trigger manual BGG update for all users (owner only)."

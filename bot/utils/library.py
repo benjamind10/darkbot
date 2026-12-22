@@ -317,6 +317,31 @@ WHERE bg.bggid = ANY(%s::integer[])
 ORDER BY bg.bggid, u.name;
 """
 
+# A NULL play count is unknown, so the game is in neither list. Played games count even when the
+# member no longer owns them.
+# Parameters: user_id (users.id), limit (games per list). Rows: (name, plays, total games in the
+# list), played games first.
+PLAY_STATS_SQL = """
+WITH ranked AS (
+    SELECT bg.name, bg.numplays, bg.numplays > 0 AS played,
+           row_number() OVER (
+               PARTITION BY bg.numplays > 0 ORDER BY bg.numplays DESC, bg.name, bg.bggid
+           ) AS pos,
+           count(*) OVER (PARTITION BY bg.numplays > 0) AS total
+    FROM boardgames bg
+    WHERE bg.userid = %(user_id)s
+      AND bg.numplays IS NOT NULL
+      AND (bg.numplays > 0 OR bg.own = TRUE)
+      AND NOT EXISTS (
+          SELECT 1 FROM boardgames e WHERE e.bggid = bg.bggid AND e.isexpansion
+      )
+)
+SELECT name, numplays, total
+FROM ranked
+WHERE pos <= %(limit)s
+ORDER BY played DESC, pos;
+"""
+
 
 @dataclass(frozen=True)
 class PickFilters:
@@ -531,3 +556,18 @@ async def owners_by_game(db_pool, bggids: list[int]) -> dict[int, list[str]]:
     for bggid, owner in await _fetch(db_pool, OWNERS_BY_GAME_SQL, (list(bggids),)):
         owners.setdefault(bggid, []).append(owner)
     return owners
+
+
+async def member_play_stats(db_pool, user_id: int, limit: int = 10) -> dict:
+    """A member's most played base games, and the ones they own with no logged plays.
+
+    "most_played" holds (name, plays) pairs and "unplayed" holds names, each up to the limit.
+    "unplayed_total" counts the owned games with no logged plays before the limit.
+    """
+    rows = await _fetch(db_pool, PLAY_STATS_SQL, {"user_id": user_id, "limit": limit})
+    unplayed = [(name, total) for name, plays, total in rows if not plays]
+    return {
+        "most_played": [(name, plays) for name, plays, _ in rows if plays],
+        "unplayed": [name for name, _ in unplayed],
+        "unplayed_total": int(unplayed[0][1]) if unplayed else 0,
+    }

@@ -132,7 +132,9 @@ async def test_link_writes_only_author(bot, mock_http_session, send):
     assert store.await_args.args[2] == 7
     reply = send.await_args.args[1]
     assert "1 games synced" in reply
-    assert "games, wishlist and trade list are visible to everyone in this server" in reply
+    assert (
+        "games, wishlist, trade list and logged plays are visible to everyone in this server"
+    ) in reply
     assert "bgunlink" in reply
 
 

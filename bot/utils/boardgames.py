@@ -1,5 +1,6 @@
 import asyncio
 import xml.etree.ElementTree as ET
+from datetime import date
 from typing import Literal
 
 import aiohttp
@@ -384,6 +385,71 @@ async def fetch_hot_games(
         return None, None
 
     logger.warning("BGG hot list request returned %s", status)
+    return None, status
+
+
+def _play_date(text: str | None) -> str | None:
+    """The date as BGG wrote it, or None when it is not a real one, such as 0000-00-00."""
+    try:
+        date.fromisoformat(text or "")
+    except ValueError:
+        return None
+    return text
+
+
+def parse_plays(xml_data: str | None) -> tuple[list[dict], int] | None:
+    """Parse a member's plays, in BGG's order, and their total; None when it is not a plays list.
+
+    Locations, comments and players are dropped: they can name people who never linked an account.
+    """
+    try:
+        root = ET.fromstring(xml_data or "")
+    except ET.ParseError:
+        return None
+    total = safe_convert(root.get("total"), None)
+    if root.tag != "plays" or total is None:
+        return None
+
+    plays = []
+    for play in root.findall("play"):
+        item = play.find("item")
+        bggid = safe_convert(item.get("objectid"), None) if item is not None else None
+        name = item.get("name") if item is not None else None
+        if bggid is not None and name:
+            plays.append(
+                {
+                    "date": _play_date(play.get("date")),
+                    "quantity": safe_convert(play.get("quantity"), 1),
+                    "bggid": bggid,
+                    "name": name,
+                }
+            )
+    return plays, total
+
+
+async def fetch_plays(
+    session: aiohttp.ClientSession, username: str, logger, api_token: str | None = None
+) -> tuple[tuple[list[dict], int] | None, int | None]:
+    """Fetch a BGG user's newest plays, up to 100; returns ((plays, total) or None, HTTP status or None)."""
+    try:
+        async with session.get(
+            f"{API2_BASE_URL}plays",
+            headers=build_bgg_lookup_headers(None, api_token),
+            params={"username": username},
+        ) as response:
+            status = response.status
+            if status == 200:
+                body = await response.text()
+                result = parse_plays(body)
+                if result is None:
+                    # The body can name other people, so only BGG's own error message is logged.
+                    logger.warning("BGG sent no plays list for %s: %s", username, parse_bgg_error(body))
+                return result, 200
+    except (aiohttp.ClientError, TimeoutError) as e:
+        logger.warning("BGG plays request for %s failed: %r", username, e)
+        return None, None
+
+    logger.warning("BGG plays request for %s returned %s", username, status)
     return None, status
 
 
