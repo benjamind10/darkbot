@@ -61,12 +61,16 @@ ON CONFLICT (bggid) DO UPDATE SET
     fetchedat     = CURRENT_TIMESTAMP;
 """
 
-# Parameters: (BGG ids as a list).
+# Facts are current while the sync still refreshes them, or until they reach the oldest allowed age.
+# Parameters: (BGG ids as a list, whether to return only current facts, oldest allowed age in days).
 STORED_FACTS_SQL = """
 SELECT bggid, name, yearpublished, minage, minplayers, maxplayers, minplaytime, maxplaytime,
        weight, bestplayers, usersrated, avgrating, categories, mechanics, image, thumbnail
 FROM bgg_games
-WHERE bggid = ANY(%s::integer[]);
+WHERE bggid = ANY(%s::integer[])
+  AND (NOT %s::boolean
+       OR fetchedat >= CURRENT_TIMESTAMP - make_interval(days => %s::integer)
+       OR EXISTS (SELECT 1 FROM boardgames bg WHERE bg.bggid = bgg_games.bggid));
 """
 
 
@@ -151,11 +155,17 @@ async def refresh_game_facts(
     return result
 
 
-async def stored_game_facts(db_pool, bggids: list[int]) -> dict[str, dict]:
-    """Stored details keyed by BGG id, in the shape ``parse_bgg_things`` returns."""
+async def stored_game_facts(
+    db_pool, bggids: list[int], current_only: bool = False
+) -> dict[str, dict]:
+    """Stored details keyed by BGG id, in the shape ``parse_bgg_things`` returns.
+
+    ``current_only`` leaves out old facts of games that are no longer in anyone's collection,
+    because the sync does not refresh those.
+    """
     async with db_pool.connection() as conn:
         async with conn.cursor() as cursor:
-            await cursor.execute(STORED_FACTS_SQL, (list(bggids),))
+            await cursor.execute(STORED_FACTS_SQL, (list(bggids), current_only, FACTS_MAX_AGE_DAYS))
             rows = await cursor.fetchall()
     return {
         str(row[0]): bg_utils.build_game_details(**dict(zip(FACT_COLUMNS, row, strict=True)))

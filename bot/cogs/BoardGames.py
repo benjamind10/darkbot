@@ -328,6 +328,17 @@ class BoardGames(commands.Cog):
         )
         await send_for_context(ctx, embed=embed)
 
+    async def _stored_facts(self, game_id: str, current_only: bool = False) -> dict | None:
+        """A game's stored details, or None when there are none or they cannot be read."""
+        try:
+            stored = await stored_game_facts(
+                self.bot.db_pool, [int(game_id)], current_only=current_only
+            )
+        except Exception as e:
+            self.bot.logger.exception(f"Error reading stored facts for {game_id}: {e}")
+            return None
+        return stored.get(game_id)
+
     @commands.hybrid_command(
         name="bginfo", help="Get BGG board game details by ID. Example: !bginfo 12345"
     )
@@ -358,11 +369,7 @@ class BoardGames(commands.Cog):
             return
         game_id = str(int(game_id))
 
-        try:
-            stored = (await stored_game_facts(self.bot.db_pool, [int(game_id)])).get(game_id)
-        except Exception as e:
-            self.bot.logger.exception(f"Error reading stored facts for {game_id}: {e}")
-            stored = None
+        stored = await self._stored_facts(game_id, current_only=True)
         if stored is not None:
             await send_for_context(ctx, embed=self._build_bgg_info_embed(stored))
             return
@@ -374,6 +381,11 @@ class BoardGames(commands.Cog):
             self.bot.logger,
             api_token=self._bgg_api_token(),
         )
+        if game is None:
+            stored = await self._stored_facts(game_id)
+            if stored is not None:
+                await send_for_context(ctx, embed=self._build_bgg_info_embed(stored))
+                return
         if game is None and status == 200:
             await send_for_context(ctx, "Game not found.")
             self.bot.logger.warning(f"No game found for ID {game_id}")
@@ -763,7 +775,7 @@ class BoardGames(commands.Cog):
                 message += " Games with no known play time are not included."
             if filters_text:
                 message += self.MISSING_DETAILS_NOTE
-            await send_for_context(ctx, message)
+            await send_for_context(ctx, message, allowed_mentions=discord.AllowedMentions.none())
             return
 
         lines = self._filter_lines(filters_text, games[0]["unknown_facts"])

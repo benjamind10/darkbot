@@ -97,6 +97,14 @@ async def test_prefix_call_is_parsed(
 
 
 @pytest.mark.asyncio
+async def test_filter_text_repeated_in_a_reply_pings_nobody(cog, send):
+    await cog.bg_playable.callback(cog, _ctx(), 4, category="@everyone")
+
+    assert "'@everyone'" in _reply(send)
+    assert send.await_args.kwargs["allowed_mentions"].to_dict() == {"parse": []}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("max_weight", [0, 0.99, 5.01, 6, float("nan"), float("inf")])
 async def test_complexity_outside_bggs_scale_is_refused(bot, cog, send, max_weight):
     guild = SimpleNamespace(fetch_scheduled_event=AsyncMock())
@@ -393,7 +401,7 @@ async def test_pick_shows_the_stored_card(bot, pick_from_reply):
 
     card = await pick_from_reply()
 
-    assert _params(bot) == ([0],)
+    assert _params(bot) == ([0], False, 30)
     assert card.title == "**Stored Game**"
     assert "2.50 / 5" in card.description
     assert card.image.url == "https://img/full.jpg"

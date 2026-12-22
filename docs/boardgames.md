@@ -26,13 +26,13 @@ All commands support both prefix (`!`) and slash (`/`) syntax.
 | `bgowners <game>` | Who in the community owns a game whose name contains `<game>`. |
 | `bgplayable <players> [minutes] [filters]` | Owned games that support `<players>`, and with `[minutes]` only those whose longest play time fits. Shows the top 25: most owned first, then best BGG rating. Expansions are left out. |
 | `eventgames <event_id> [filters]` | For a Discord scheduled event: counts the interested members (bots not counted), lists the games owned by interested linked members that support that head count with each owner (top 25, ordered like `bgplayable`, no expansions), and names interested members who have no link. Server only. |
-| `bgtrades` | Games one linked member offers for trade that another has marked wishlist, want or want to buy, as `Catan: Ann → Ben, Cal` (Ann offers; Ben and Cal want). Nobody is notified. Shows the first 25 games by name. |
+| `bgtrades` | Games one linked member offers for trade that another has marked wishlist (except priority 5, "Don't buy this"), want or want to buy, as `Catan: Ann → Ben, Cal` (Ann offers; Ben and Cal want). Nobody is notified. Shows the first 25 games by name. |
 | `bgsimilar <game>` | Owned games that share the most mechanics and categories with a library game, then best BGG rating (top 10, no expansions), with their owners and what they share. `<game>` is a BGG ID or part of a name; digits are tried as an ID first, so `1846` finds the game titled 1846 unless a library game has that ID. |
 | `bghot` | The board games BGG lists as hot now, live from BGG, with the owners of those the community has. |
 | `bgstats [member]` | A linked member's 10 most played games, and up to 10 games they own with no logged plays, with the full count. Without `[member]` it shows your own. Server only. |
 | `bgplays [member]` | The newest 25 plays a linked member logged on BGG, live from BGG, with their total. Without `[member]` it shows your own. Server only. |
 | `bgsearch <query>` | Search BGG and show the best match (exact title first, then most rated) plus up to four other matches. Misspelled titles fall back to the closest names. |
-| `bginfo <bgg_id>` | Show a card for one game: cover, players, play time, complexity and a link to its BGG page. Library games are answered from the stored facts; other games are looked up on BGG. |
+| `bginfo <bgg_id>` | Show a card for one game: cover, players, play time, complexity and a link to its BGG page. Library games are answered from the stored facts. Other games are looked up on BGG, unless facts from the last 30 days are stored; older facts are shown only when BGG does not answer. |
 | `bggcollection <bgg_username>` | Show a BGG user's collection live from BGG. |
 
 ### Owner and admin commands
@@ -122,7 +122,7 @@ DarkBot calls five BGG XML API2 endpoints, always with the `BGG_API_TOKEN` beare
 | Endpoint | Used by | Request |
 |----------|---------|---------|
 | `https://boardgamegeek.com/xmlapi2/search` | `bgsearch` | `query=<text>&type=boardgame,boardgameexpansion` |
-| `https://boardgamegeek.com/xmlapi2/thing` | `bgsearch`, `bginfo` (games with no stored facts), daily sync | `id=<bgg ids, up to 20>&stats=1` |
+| `https://boardgamegeek.com/xmlapi2/thing` | `bgsearch`, `bginfo` (games with no current stored facts), daily sync | `id=<bgg ids, up to 20>&stats=1` |
 | `https://boardgamegeek.com/xmlapi2/collection` | `bglink`, `bggcollection`, daily sync | `username=<name>&stats=1&subtype=boardgame`; `bglink` and the sync repeat it with `subtype=boardgameexpansion` to tell expansions apart |
 | `https://boardgamegeek.com/xmlapi2/hot` | `bghot` | `type=boardgame` |
 | `https://boardgamegeek.com/xmlapi2/plays` | `bgplays` | `username=<name>`; only the first page, which holds up to 100 plays |
@@ -144,7 +144,7 @@ username, whether their collection was private at the last sync, and whether the
 
 For each game in a linked member's collection (`boardgames` table): the BGG id, the name, the
 average rating, the collection status flags (owned, previously owned, for trade, want, want to
-play, want to buy, wishlist, preordered), the minimum and maximum player counts, the minimum and
+play, want to buy, wishlist without "Don't buy this" entries, preordered), the minimum and maximum player counts, the minimum and
 maximum play times, the member's logged play count as reported in the collection, the BGG rating
 (Bayesian average), and whether it is an expansion.
 

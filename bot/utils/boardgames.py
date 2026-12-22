@@ -472,6 +472,11 @@ def _merge_copies(items: list[dict[str, object]]) -> list[dict[str, object]]:
     return list(merged.values())
 
 
+def _is_wishlisted(status: ET.Element) -> bool:
+    """BGG also keeps games a member marked "Don't buy this" on the wishlist, as priority 5."""
+    return status.get("wishlist") == "1" and status.get("wishlistpriority") != "5"
+
+
 def parse_bgg_collection(xml_data: str) -> list[dict[str, object]]:
     """Parse BGG collection XML into normalized item dictionaries."""
 
@@ -507,7 +512,7 @@ def parse_bgg_collection(xml_data: str) -> list[dict[str, object]]:
                 "want": status.get("want", "0") == "1" if status is not None else False,
                 "wanttoplay": status.get("wanttoplay", "0") == "1" if status is not None else False,
                 "wanttobuy": status.get("wanttobuy", "0") == "1" if status is not None else False,
-                "wishlist": status.get("wishlist", "0") == "1" if status is not None else False,
+                "wishlist": _is_wishlisted(status) if status is not None else False,
                 "preordered": status.get("preordered", "0") == "1" if status is not None else False,
                 "minplayers": safe_convert(stats.get("minplayers") if stats is not None else None, 0),
                 "maxplayers": safe_convert(stats.get("maxplayers") if stats is not None else None, 0),

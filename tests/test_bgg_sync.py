@@ -4,6 +4,7 @@ import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import discord
 import pytest
 from utils.boardgames import (
     SYNC_BACKOFF,
@@ -286,6 +287,34 @@ async def test_manual_update_sends_its_summary_before_the_facts_pass(
     refresh_facts.assert_awaited_once()
     assert "2/2 synced" in sent_before_facts[-1]
     assert send.await_count == len(sent_before_facts)
+
+
+@pytest.mark.asyncio
+async def test_manual_update_outlasting_the_slash_token_still_refreshes_facts(
+    bot, monkeypatch, refresh_facts
+):
+    cog = _cog(bot)
+    monkeypatch.setattr(
+        "bot.cogs.BoardGames.bg_utils.process_bgg_users", AsyncMock(return_value=SUMMARY)
+    )
+    expired = discord.HTTPException(
+        response=SimpleNamespace(status=401, reason="Unauthorized"),
+        message={"code": 50027, "message": "Invalid Webhook Token"},
+    )
+    ctx = SimpleNamespace(
+        interaction=SimpleNamespace(
+            response=SimpleNamespace(is_done=lambda: True),
+            followup=SimpleNamespace(send=AsyncMock(side_effect=expired)),
+        ),
+        channel=SimpleNamespace(send=AsyncMock()),
+        bot=bot,
+        command="manualbggupdate",
+    )
+
+    await cog.manual_bgg_update.callback(cog, ctx)
+
+    refresh_facts.assert_awaited_once()
+    assert "2/2 synced" in ctx.channel.send.await_args.args[0]
 
 
 @pytest.mark.asyncio

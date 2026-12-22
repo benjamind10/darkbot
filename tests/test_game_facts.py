@@ -263,7 +263,7 @@ async def test_stored_facts_read_back_the_same_as_parsed(mock_db_pool, mock_http
         "thumbnail": "https://cf.geekdo-images.com/thumb/catan.jpg",
     }
     sql, params = mock_db_pool.cursor.execute.await_args.args
-    assert (sql, params) == (STORED_FACTS_SQL, ([13, 99],))
+    assert (sql, params) == (STORED_FACTS_SQL, ([13, 99], False, 30))
 
 
 @pytest.mark.asyncio

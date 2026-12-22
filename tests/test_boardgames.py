@@ -305,6 +305,22 @@ async def test_bgg_collection_of_500_games_is_one_message(bot, mock_http_session
     assert len(shown) == 500
 
 
+@pytest.mark.parametrize(
+    ("status", "wishlisted"),
+    [
+        ('wishlist="1" wishlistpriority="1"', True),
+        ('wishlist="1" wishlistpriority="4"', True),
+        ('wishlist="1"', True),
+        ('wishlist="1" wishlistpriority="5"', False),
+        ('wishlist="0"', False),
+    ],
+)
+def test_parse_bgg_collection_leaves_dont_buy_this_off_the_wishlist(status, wishlisted):
+    xml = f'<items><item objectid="13"><name>Catan</name><status own="0" {status}/></item></items>'
+
+    assert parse_bgg_collection(xml)[0]["wishlist"] is wishlisted
+
+
 def test_parse_bgg_collection_malformed_xml():
     assert parse_bgg_collection("<items><item></items>") == []
 
@@ -736,6 +752,35 @@ async def test_bginfo_falls_back_to_bgg_when_the_database_read_fails(bot, bginfo
 
     assert len(result.requests) == 1
     assert result.embed.title == "**Catan**"
+
+
+@pytest.fixture
+def outdated_facts(bot):
+    """The game's stored facts are old and no longer refreshed."""
+
+    async def _execute(sql, params=()):
+        current_only = len(params) > 1 and params[1]
+        bot.db_pool.cursor.fetchall.return_value = [] if current_only else [CATAN_ROW]
+
+    bot.db_pool.cursor.execute.side_effect = _execute
+
+
+@pytest.mark.asyncio
+async def test_bginfo_asks_bgg_when_the_stored_facts_are_outdated(bginfo, outdated_facts):
+    result = await bginfo("13", **CATAN_REPLY)
+
+    assert len(result.requests) == 1
+    assert result.embed.title == "**Catan**"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply", [{"status": 500}, {"status": 200, "body": "<html/>"}, {"exception": TimeoutError()}]
+)
+async def test_bginfo_shows_outdated_facts_when_bgg_does_not_answer(bginfo, outdated_facts, reply):
+    result = await bginfo("13", **reply)
+
+    assert result.embed.title == "**CATAN**"
 
 
 @pytest.mark.asyncio
