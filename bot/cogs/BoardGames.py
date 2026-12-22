@@ -11,6 +11,7 @@ import datetime
 import discord
 from discord.ext import commands, tasks
 from utils import boardgames as bg_utils
+from utils.bgg_search import find_bgg_games
 from utils.discord_context import defer_if_interaction, send_for_context
 from utils.library import find_event_games, find_owners, find_playable, linked_members
 
@@ -182,7 +183,7 @@ class BoardGames(commands.Cog):
             return
 
         self.bot.logger.info(f"BGG search query: {search_query}")
-        games, source, status = await bg_utils.search_bgg_games(
+        games, details, status = await find_bgg_games(
             self.bot.http_session,
             search_query,
             self.bot.logger,
@@ -193,7 +194,11 @@ class BoardGames(commands.Cog):
         if not games:
             if status == 200:
                 await send_for_context(ctx, "No games found.")
-                self.bot.logger.warning("No results from BGG %s search", source or "unknown")
+                self.bot.logger.warning("No BGG results for: %s", search_query)
+            elif status == 429:
+                await send_for_context(
+                    ctx, "BoardGameGeek is limiting requests right now. Try again in a minute."
+                )
             else:
                 await send_for_context(ctx, "Failed to retrieve search results from BGG.")
             return
@@ -204,14 +209,20 @@ class BoardGames(commands.Cog):
             top_game["bggid"],
             top_game["name"],
         )
-        game, game_status = await bg_utils.fetch_bgg_thing(
-            self.bot.http_session,
-            top_game["bggid"],
-            self.bot.logger,
-            api_token=self._bgg_api_token(),
-        )
-        if game is not None and game_status == 200:
-            await send_for_context(ctx, embed=self._build_bgg_info_embed(game))
+        game = details.get(top_game["bggid"])
+        if game is not None:
+            embed = self._build_bgg_info_embed(game)
+            others = [details.get(g["bggid"], g) for g in games[1:]]
+            if others:
+                embed.add_field(
+                    name="Other matches (use /bginfo with the ID)",
+                    value="\n".join(
+                        f"{o['name'][:150]} ({o['yearpublished']}) - ID {o['bggid']}"
+                        for o in others
+                    ),
+                    inline=False,
+                )
+            await send_for_context(ctx, embed=embed)
             return
 
         embed = self._build_bgg_search_results_embed(

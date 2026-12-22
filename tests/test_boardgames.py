@@ -397,7 +397,7 @@ async def test_search_boardgame_uses_api2_search(bot, mock_http_session, monkeyp
 
     await cog.search_boardgame.callback(cog, ctx, search_query="Catan")
 
-    assert search_params == {"query": "Catan"}
+    assert search_params == {"query": "Catan", "type": "boardgame,boardgameexpansion"}
     assert search_headers.get("User-Agent") == BGG_USER_AGENT
     assert thing_params == {"id": "13", "stats": 1}
     assert thing_headers["Accept"] == BGG_API_HEADERS["Accept"]
@@ -467,7 +467,7 @@ async def test_search_boardgame_preserves_results_when_top_detail_lookup_fails(
     bot.config = SimpleNamespace(services=SimpleNamespace(bgg_cookie=None, bgg_api_token=TEST_TOKEN))
 
     monkeypatch.setattr(
-        "bot.cogs.BoardGames.bg_utils.search_bgg_games",
+        "utils.bgg_search.bg_utils.search_bgg_games",
         AsyncMock(
             return_value=(
                 [
@@ -480,8 +480,8 @@ async def test_search_boardgame_preserves_results_when_top_detail_lookup_fails(
         ),
     )
     monkeypatch.setattr(
-        "bot.cogs.BoardGames.bg_utils.fetch_bgg_thing",
-        AsyncMock(return_value=(None, 403)),
+        "utils.bgg_search.bg_utils.fetch_bgg_things",
+        AsyncMock(return_value=({}, 403)),
     )
     send = AsyncMock()
     monkeypatch.setattr("bot.cogs.BoardGames.send_for_context", send)

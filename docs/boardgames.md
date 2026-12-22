@@ -25,7 +25,7 @@ All commands support both prefix (`!`) and slash (`/`) syntax.
 | `bgowners <game>` | Who in the community owns a game whose name contains `<game>`. |
 | `bgplayable <players> [minutes]` | Owned games that support `<players>`, and with `[minutes]` only those whose longest play time fits. |
 | `eventgames <event_id>` | For a Discord scheduled event: counts the interested members (bots not counted), lists the games owned by interested linked members that support that head count with each owner, and names interested members who have no link. Server only. |
-| `bgsearch <query>` | Search BGG and show details for the top result. |
+| `bgsearch <query>` | Search BGG and show the best match (exact title first, then most rated) plus up to four other matches. Misspelled titles fall back to the closest names. |
 | `bginfo <bgg_id>` | Show BGG details for one game. |
 | `bggcollection <bgg_username>` | Show a BGG user's collection live from BGG. |
 
@@ -49,8 +49,8 @@ DarkBot calls three BGG XML API2 endpoints, always with the `BGG_API_TOKEN` bear
 
 | Endpoint | Used by | Request |
 |----------|---------|---------|
-| `https://boardgamegeek.com/xmlapi2/search` | `bgsearch` | `query=<text>` |
-| `https://boardgamegeek.com/xmlapi2/thing` | `bgsearch`, `bginfo` | `id=<bgg id>&stats=1` |
+| `https://boardgamegeek.com/xmlapi2/search` | `bgsearch` | `query=<text>&type=boardgame,boardgameexpansion` |
+| `https://boardgamegeek.com/xmlapi2/thing` | `bgsearch`, `bginfo` | `id=<bgg ids, up to 20>&stats=1` |
 | `https://boardgamegeek.com/xmlapi2/collection` | `bglink`, `bggcollection`, daily sync | `username=<name>&stats=1&subtype=boardgame` |
 
 When a BGG session cookie is configured, `collection` requests also send it with `showprivate=1`

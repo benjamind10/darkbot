@@ -8,6 +8,7 @@ BASE_URL = "https://boardgamegeek.com/xmlapi/"
 API2_BASE_URL = "https://boardgamegeek.com/xmlapi2/"
 BGG_CREDIT_FOOTER = "Data from BoardGameGeek"
 QUEUED_ATTEMPTS = 7
+MAX_THING_IDS = 20  # BGG rejects a thing request for more ids
 BGG_USER_AGENT = "DarkBot (https://github.com/benjamind10/darkbot)"
 BGG_API_HEADERS = {
     "User-Agent": BGG_USER_AGENT,
@@ -93,7 +94,7 @@ async def search_bgg_games(
     async with session.get(
         search_url,
         headers=add_bgg_auth_header({"User-Agent": BGG_USER_AGENT}, api_token),
-        params={"query": search_query},
+        params={"query": search_query, "type": "boardgame,boardgameexpansion"},
     ) as response:
         if response.status == 200:
             games = parse_bgg_search(await response.text())
@@ -161,9 +162,21 @@ def parse_bgg_thing(xml_data: str) -> dict[str, object] | None:
         return None
 
     item = root.find("item")
-    if item is None:
-        return None
+    return _parse_thing_item(item) if item is not None else None
 
+
+def parse_bgg_things(xml_data: str) -> dict[str, dict[str, object]]:
+    """Parse a multi-game thing response into details keyed by BGG id."""
+
+    try:
+        root = ET.fromstring(xml_data)
+    except ET.ParseError:
+        return {}
+
+    return {item.attrib.get("id", "N/A"): _parse_thing_item(item) for item in root.findall("item")}
+
+
+def _parse_thing_item(item: ET.Element) -> dict[str, object]:
     name = next(
         (name_el.attrib.get("value") for name_el in item.findall("name") if name_el.attrib.get("type") == "primary"),
         None,
@@ -224,6 +237,26 @@ async def fetch_bgg_thing(
 
     logger.warning("BGG thing lookup for %s returned %s", game_id, status)
     return None, status
+
+
+async def fetch_bgg_things(
+    session: aiohttp.ClientSession,
+    game_ids: list[str],
+    logger,
+    api_token: str | None = None,
+) -> tuple[dict[str, dict[str, object]], int]:
+    """Fetch details for up to MAX_THING_IDS games in one request, keyed by BGG id."""
+    async with session.get(
+        f"{API2_BASE_URL}thing",
+        headers=build_bgg_lookup_headers(None, api_token),
+        params={"id": ",".join(game_ids[:MAX_THING_IDS]), "stats": 1},
+    ) as response:
+        status = response.status
+        if status == 200:
+            return parse_bgg_things(await response.text()), 200
+
+    logger.warning("BGG thing lookup for %d games returned %s", len(game_ids), status)
+    return {}, status
 
 
 def parse_bgg_collection(xml_data: str) -> list[dict[str, object]]:
