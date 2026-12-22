@@ -57,6 +57,8 @@ class Database(commands.Cog):
         name="adduser",
         help="Adds a new user or updates an existing one.",
     )
+    @commands.guild_only()
+    @commands.has_permissions(administrator=True)
     async def add_user(
         self,
         ctx,

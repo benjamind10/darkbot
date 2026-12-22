@@ -1,5 +1,6 @@
 import asyncio
 import xml.etree.ElementTree as ET
+from typing import Literal
 
 import aiohttp
 
@@ -20,6 +21,22 @@ UPDATE users
 SET bggprivate = %s::boolean, datemodified = CURRENT_TIMESTAMP
 WHERE id = %s::integer;
 """
+LINK_BGG_USER_SQL = """
+INSERT INTO users (name, discorduser, bgguser)
+VALUES (%s, %s, %s)
+ON CONFLICT (discorduser) DO UPDATE
+SET name = EXCLUDED.name, bgguser = EXCLUDED.bgguser, bggprivate = FALSE
+RETURNING id;
+"""
+BGG_NAME_LINKED_ELSEWHERE_SQL = """
+SELECT 1 FROM users
+WHERE lower(bgguser) = lower(%s) AND discorduser <> %s
+LIMIT 1;
+"""
+UNLINK_BGG_USER_SQL = (
+    "DELETE FROM boardgames WHERE userid = (SELECT id FROM users WHERE discorduser = %s);",
+    "UPDATE users SET bgguser = NULL, bggprivate = FALSE WHERE discorduser = %s AND bgguser IS NOT NULL RETURNING id;",
+)
 
 
 class BGGAuthError(Exception):
@@ -422,6 +439,81 @@ async def fetch_bgg_collection(
         username,
     )
     return (None, last_status)
+
+
+async def verify_bgg_username(
+    session: aiohttp.ClientSession,
+    logger,
+    username: str,
+    cookie_value: str | None = None,
+    api_token: str | None = None,
+) -> tuple[Literal["ok", "unknown", "denied", "pending", "error"], list[dict] | None]:
+    """Check a BGG name by fetching its collection; returns (outcome, parsed games)."""
+    xml_data, status = await fetch_bgg_collection(
+        username,
+        logger,
+        session,
+        cookie_value=cookie_value,
+        api_token=api_token,
+        queued_attempts=QUEUED_ATTEMPTS,
+    )
+
+    if status == 200 and xml_data is not None:
+        bgg_error = parse_bgg_error(xml_data)
+        if bgg_error == "Invalid username specified":
+            return "unknown", None
+        if bgg_error:
+            logger.warning("BGG collection error for %s: %s", username, bgg_error)
+            return "error", None
+        return "ok", parse_bgg_collection(xml_data)
+    if status in (401, 403):
+        return "denied", None
+    if status == 202 or (status is None and xml_data is None):
+        return "pending", None
+    return "error", None
+
+
+async def bgg_name_linked_to_other(db_pool, logger, discord_id: int, bgguser: str) -> bool:
+    """True when a different Discord user already has this BGG name linked (case-insensitive)."""
+    try:
+        async with db_pool.connection() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(BGG_NAME_LINKED_ELSEWHERE_SQL, (bgguser, discord_id))
+                row = await cursor.fetchone()
+        return row is not None
+    except Exception as e:
+        logger.exception(f"Exception occurred while checking BGG name {bgguser}: {e}")
+        raise
+
+
+async def link_bgg_user(db_pool, logger, discord_id: int, name: str, bgguser: str) -> int:
+    """Upsert the member's own row with this BGG name; returns the user id."""
+    try:
+        async with db_pool.connection() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(LINK_BGG_USER_SQL, (name, discord_id, bgguser))
+                row = await cursor.fetchone()
+        logger.info("Linked discord user %s to BGG user %s", discord_id, bgguser)
+        return int(row[0])
+    except Exception as e:
+        logger.exception(f"Exception occurred while linking discord user {discord_id}: {e}")
+        raise
+
+
+async def unlink_bgg_user(db_pool, logger, discord_id: int) -> bool:
+    """Delete the member's stored games and clear their BGG name in one transaction."""
+    delete_sql, update_sql = UNLINK_BGG_USER_SQL
+    try:
+        async with db_pool.connection() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(delete_sql, (discord_id,))
+                await cursor.execute(update_sql, (discord_id,))
+                row = await cursor.fetchone()
+        logger.info("Unlinked discord user %s from BGG (changed=%s)", discord_id, row is not None)
+        return row is not None
+    except Exception as e:
+        logger.exception(f"Exception occurred while unlinking discord user {discord_id}: {e}")
+        raise
 
 
 async def upsert_boardgame(db_pool, logger, game_data):

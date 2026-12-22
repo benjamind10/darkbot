@@ -324,6 +324,117 @@ class BoardGames(commands.Cog):
             await send_for_context(ctx, "An error occurred during fetch.")
 
     @commands.hybrid_command(
+        name="bglink", help="Link your own BGG account. Example: !bglink MyBggName"
+    )
+    async def bgg_link(self, ctx, bgg_username: str):
+        """
+        Links the caller's Discord account to a BGG username after BGG confirms it.
+
+        Args:
+            ctx (commands.Context): The command context.
+            bgg_username (str): The BGG username to link.
+        """
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await defer_if_interaction(ctx)
+
+        if not await self._ensure_bgg_token(ctx):
+            return
+
+        discord_id = ctx.author.id
+        bgg_username = bgg_username.strip()
+        try:
+            if await bg_utils.bgg_name_linked_to_other(
+                self.bot.db_pool, self.bot.logger, discord_id, bgg_username
+            ):
+                await send_for_context(
+                    ctx, f"The BGG name {bgg_username} is already linked to another member."
+                )
+                return
+
+            outcome, games = await bg_utils.verify_bgg_username(
+                self.bot.http_session,
+                self.bot.logger,
+                bgg_username,
+                cookie_value=self.bot.config.services.bgg_cookie,
+                api_token=self._bgg_api_token(),
+            )
+        except Exception as e:
+            self.bot.logger.exception(f"Error preparing BGG link for {bgg_username}: {e}")
+            await send_for_context(ctx, "Failed to link your BGG account.")
+            return
+
+        if outcome == "unknown":
+            await send_for_context(ctx, f"BGG has no user named {bgg_username}.")
+            return
+        if outcome == "denied":
+            await send_for_context(
+                ctx,
+                f"BGG denied access to {bgg_username}'s collection. The collection may be private, or the bot's BGG API token may be invalid.",
+            )
+            return
+        if outcome == "pending":
+            await send_for_context(
+                ctx,
+                f"BGG is still preparing {bgg_username}'s collection. Try again in a minute.",
+            )
+            return
+        if outcome != "ok" or games is None:
+            await send_for_context(ctx, "Failed to verify your BGG account with BGG.")
+            return
+
+        try:
+            user_id = await bg_utils.link_bgg_user(
+                self.bot.db_pool,
+                self.bot.logger,
+                discord_id,
+                ctx.author.display_name,
+                bgg_username,
+            )
+        except Exception:
+            await send_for_context(ctx, "Failed to link your BGG account.")
+            return
+
+        try:
+            result = await bg_utils.store_collection(
+                self.bot.db_pool, self.bot.logger, user_id, games
+            )
+        except Exception as e:
+            self.bot.logger.exception(f"Error storing collection for {bgg_username}: {e}")
+            await send_for_context(
+                ctx,
+                f"Linked {bgg_username}, but syncing the collection failed. It will sync at the next daily update.",
+            )
+            return
+
+        await send_for_context(ctx, f"Linked {bgg_username} - {result['upserted']} games synced.")
+
+    @commands.hybrid_command(
+        name="bgunlink", help="Unlink your BGG account and remove your stored library."
+    )
+    async def bgg_unlink(self, ctx):
+        """
+        Removes the caller's BGG link and stored library rows.
+
+        Args:
+            ctx (commands.Context): The command context.
+        """
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await defer_if_interaction(ctx)
+
+        try:
+            changed = await bg_utils.unlink_bgg_user(
+                self.bot.db_pool, self.bot.logger, ctx.author.id
+            )
+        except Exception:
+            await send_for_context(ctx, "Failed to unlink your BGG account.")
+            return
+
+        if not changed:
+            await send_for_context(ctx, "You have no BGG account linked.")
+            return
+        await send_for_context(ctx, "Unlinked your BGG account and removed your stored games.")
+
+    @commands.hybrid_command(
         name="manualbggupdate", help="Trigger manual BGG update for all users (owner only)."
     )
     @commands.is_owner()
