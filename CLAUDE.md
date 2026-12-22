@@ -85,6 +85,8 @@ Three SQL files must be applied to PostgreSQL:
 - `events_schema.sql` - Events and RSVPs
 - `modlog_schema.sql` - Guild config, moderation logs, message cache
 
+Schema changes for an existing database ship as idempotent files in `migrations/`, applied by hand before restarting: `docker compose exec -T db psql -U postgres -d darkbot < migrations/<file>.sql`. `darkbot.sql` carries the same change for fresh installs.
+
 ### Event System
 
 `EventManager` in `core/events.py` handles Discord event delegation. It logs events to the modlog channel (if configured) for: message deletes/edits, member joins/leaves/kicks, bans/unbans. The ModLog cog provides the `log_to_modlog()` helper and guild config management.

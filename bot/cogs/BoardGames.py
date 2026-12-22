@@ -5,8 +5,11 @@ BoardGames Cog
 Handles board game related commands, including integration with BoardGameGeek (BGG).
 """
 
+import asyncio
+import datetime
+
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 from utils.discord_context import defer_if_interaction, send_for_context
 from utils import boardgames as bg_utils
 
@@ -17,6 +20,7 @@ class BoardGames(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.redis = bot.redis_manager
+        self._sync_lock = asyncio.Lock()
 
     MISSING_TOKEN_MESSAGE = (
         "BoardGameGeek lookups are unavailable: the bot's BGG API token is not configured."
@@ -28,6 +32,32 @@ class BoardGames(commands.Cog):
                 "BoardGames | BGG_API_TOKEN is not set; BGG commands will refuse to run. "
                 "Register an app at https://boardgamegeek.com/applications."
             )
+            return
+        self.daily_library_sync.start()
+
+    async def cog_unload(self):
+        self.daily_library_sync.cancel()
+
+    @tasks.loop(time=datetime.time(hour=9, minute=0, tzinfo=datetime.UTC))
+    async def daily_library_sync(self):
+        try:
+            async with self._sync_lock:
+                summary = await bg_utils.process_bgg_users(
+                    self.bot.db_pool,
+                    self.bot.http_session,
+                    self.bot.logger,
+                    cookie_value=self.bot.config.services.bgg_cookie,
+                    api_token=self._bgg_api_token(),
+                )
+            self.bot.logger.info("Daily BGG library sync completed: %s", summary)
+        except bg_utils.BGGAuthError as e:
+            self.bot.logger.error("Daily BGG library sync aborted, no users were changed: %s", e)
+        except Exception as e:
+            self.bot.logger.exception("Daily BGG library sync failed: %s", e)
+
+    @daily_library_sync.before_loop
+    async def _before_daily_library_sync(self):
+        await self.bot.wait_until_ready()
 
     def _bgg_api_token(self):
         return getattr(self.bot.config.services, "bgg_api_token", None)
@@ -304,15 +334,20 @@ class BoardGames(commands.Cog):
         if not await self._ensure_bgg_token(ctx):
             return
 
+        if self._sync_lock.locked():
+            await send_for_context(ctx, "A BGG sync is already running.")
+            return
+
         await send_for_context(ctx, "Starting manual update of BGG collections. Please wait...")
         try:
-            summary = await bg_utils.process_bgg_users(
-                self.bot.db_pool,
-                self.bot.http_session,
-                self.bot.logger,
-                cookie_value=self.bot.config.services.bgg_cookie,
-                api_token=self._bgg_api_token(),
-            )
+            async with self._sync_lock:
+                summary = await bg_utils.process_bgg_users(
+                    self.bot.db_pool,
+                    self.bot.http_session,
+                    self.bot.logger,
+                    cookie_value=self.bot.config.services.bgg_cookie,
+                    api_token=self._bgg_api_token(),
+                )
             await send_for_context(
                 ctx,
                 "BGG collections updated: {synced}/{users} synced, {marked_private} marked private, "

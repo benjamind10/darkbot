@@ -37,6 +37,7 @@ create table boardgames
     maxplayers   integer,
     minplaytime  integer,
     numplays     integer,
+    maxplaytime  integer,
     constraint unique_userid_bggid
         unique (userid, bggid)
 );
@@ -124,11 +125,33 @@ as
 $$
 BEGIN
     RETURN QUERY
-    SELECT users.id, users.bgguser FROM users WHERE users.bgguser IS NOT NULL AND coalesce(users.bggprivate, FALSE) = FALSE;
+    SELECT users.id, users.bgguser FROM users WHERE users.bgguser IS NOT NULL AND coalesce(users.bggprivate, FALSE) = FALSE AND coalesce(users.isenabled, TRUE) = TRUE;
 END;
 $$;
 
 alter function get_all_bggusers() owner to postgres;
+
+create function prune_user_boardgames(p_userid integer, p_keep_bggids integer[]) returns integer
+    language plpgsql
+as
+$$
+DECLARE
+    deleted_count INTEGER;
+BEGIN
+    IF p_keep_bggids IS NULL OR cardinality(p_keep_bggids) = 0 THEN
+        RETURN 0;
+    END IF;
+
+    DELETE FROM boardgames
+    WHERE userid = p_userid
+      AND NOT (bggid = ANY (p_keep_bggids));
+
+    GET DIAGNOSTICS deleted_count = ROW_COUNT;
+    RETURN deleted_count;
+END;
+$$;
+
+alter function prune_user_boardgames(integer, integer[]) owner to postgres;
 
 create function set_bgg_private(user_id integer, is_private boolean) returns text
     language plpgsql
@@ -151,7 +174,7 @@ $$;
 
 alter function set_bgg_private(integer, boolean) owner to postgres;
 
-create function upsert_boardgame(p_userid integer, p_name character varying, p_bggid integer, p_avgrating double precision, p_own boolean, p_prevowned boolean, p_fortrade boolean, p_want boolean, p_wanttoplay boolean, p_wanttobuy boolean, p_wishlist boolean, p_preordered boolean, p_minplayers integer, p_maxplayers integer, p_minplaytime integer, p_numplays integer) returns text
+create function upsert_boardgame(p_userid integer, p_name character varying, p_bggid integer, p_avgrating double precision, p_own boolean, p_prevowned boolean, p_fortrade boolean, p_want boolean, p_wanttoplay boolean, p_wanttobuy boolean, p_wishlist boolean, p_preordered boolean, p_minplayers integer, p_maxplayers integer, p_minplaytime integer, p_numplays integer, p_maxplaytime integer) returns text
     language plpgsql
 as
 $$
@@ -159,9 +182,9 @@ DECLARE
     result_id INTEGER;
 BEGIN
     INSERT INTO boardgames (userid, name, bggid, avgrating, own, prevowned, fortrade, want, wanttoplay, wanttobuy,
-                            wishlist, preordered, minplayers, maxplayers, minplaytime, numplays)
+                            wishlist, preordered, minplayers, maxplayers, minplaytime, numplays, maxplaytime)
     VALUES (p_userid, p_name, p_bggid, p_avgrating, p_own, p_prevowned, p_fortrade, p_want, p_wanttoplay, p_wanttobuy,
-            p_wishlist, p_preordered, p_minplayers, p_maxplayers, p_minplaytime, p_numplays)
+            p_wishlist, p_preordered, p_minplayers, p_maxplayers, p_minplaytime, p_numplays, p_maxplaytime)
     ON CONFLICT (userid, bggid) DO UPDATE SET
                                       name        = EXCLUDED.name,
                                       avgrating   = EXCLUDED.avgrating,
@@ -176,7 +199,8 @@ BEGIN
                                       minplayers  = EXCLUDED.minplayers,
                                       maxplayers  = EXCLUDED.maxplayers,
                                       minplaytime = EXCLUDED.minplaytime,
-                                      numplays    = EXCLUDED.numplays
+                                      numplays    = EXCLUDED.numplays,
+                                      maxplaytime = EXCLUDED.maxplaytime
     RETURNING id INTO result_id;
 
     RETURN 'Boardgame ID: ' || result_id::TEXT;
@@ -186,7 +210,7 @@ EXCEPTION
 END;
 $$;
 
-alter function upsert_boardgame(integer, varchar, integer, double precision, boolean, boolean, boolean, boolean, boolean, boolean, boolean, boolean, integer, integer, integer, integer) owner to postgres;
+alter function upsert_boardgame(integer, varchar, integer, double precision, boolean, boolean, boolean, boolean, boolean, boolean, boolean, boolean, integer, integer, integer, integer, integer) owner to postgres;
 
 create function upsert_user(_name text, _discorduser bigint, _bgguser text, _isenabled boolean) returns text
     language plpgsql

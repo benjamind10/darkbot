@@ -446,6 +446,7 @@ async def upsert_boardgame(db_pool, logger, game_data):
                         CAST(%s AS INTEGER),
                         CAST(%s AS INTEGER),
                         CAST(%s AS INTEGER),
+                        CAST(%s AS INTEGER),
                         CAST(%s AS INTEGER)
                     );
                     """,
@@ -466,6 +467,7 @@ async def upsert_boardgame(db_pool, logger, game_data):
                         game_data["maxplayers"],
                         game_data["minplaytime"],
                         game_data["numplays"],
+                        game_data["maxplaytime"],
                     ),
                 )
         logger.info(
@@ -474,6 +476,62 @@ async def upsert_boardgame(db_pool, logger, game_data):
     except Exception as e:
         logger.exception(f"Exception occurred while upserting game {game_data['name']}: {e}")
         raise
+
+
+async def prune_user_boardgames(db_pool, logger, user_id: int, keep_bggids: list[int]) -> int:
+    """Delete a user's stored games that are not in ``keep_bggids``; returns rows deleted.
+
+    An empty keep list deletes nothing and issues no query.
+    """
+    if not keep_bggids:
+        return 0
+
+    try:
+        async with db_pool.connection() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(
+                    "SELECT prune_user_boardgames(CAST(%s AS INTEGER), CAST(%s AS INTEGER[]));",
+                    (user_id, list(keep_bggids)),
+                )
+                row = await cursor.fetchone()
+        pruned = int(row[0]) if row and row[0] is not None else 0
+        logger.info("Pruned %d games no longer in BGG collection for user id=%s", pruned, user_id)
+        return pruned
+    except Exception as e:
+        logger.exception(f"Exception occurred while pruning games for user {user_id}: {e}")
+        raise
+
+
+async def store_collection(db_pool, logger, user_id: int, games: list[dict]) -> dict[str, int]:
+    """Upsert a parsed collection, then prune the user's rows missing from it.
+
+    Pruning only happens for a non-empty ``games`` list. Games whose upsert failed
+    stay in the keep list so a transient database error never deletes a row.
+    """
+    result = {"upserted": 0, "failed": 0, "pruned": 0}
+    keep_bggids: list[int] = []
+
+    for parsed_item in games:
+        game_data = {"userid": user_id, **parsed_item}
+        try:
+            bggid = int(game_data["bggid"])
+        except (TypeError, ValueError):
+            bggid = None
+        if bggid is not None:
+            keep_bggids.append(bggid)
+
+        try:
+            await upsert_boardgame(db_pool, logger, game_data)
+            result["upserted"] += 1
+        except Exception:
+            logger.warning(
+                "Upsert failed for user id=%s game %s - continuing", user_id, game_data.get("name")
+            )
+            result["failed"] += 1
+
+    if games:
+        result["pruned"] = await prune_user_boardgames(db_pool, logger, user_id, keep_bggids)
+    return result
 
 
 async def set_bgg_private(db_pool, logger, user_id: int, is_private: bool = True) -> None:
@@ -554,16 +612,7 @@ async def process_bgg_users(
                 summary["failed"] += 1
                 continue
 
-            for parsed_item in games:
-                game_data = {"userid": user_id, **parsed_item}
-                try:
-                    await upsert_boardgame(db_pool, logger, game_data)
-                except Exception:
-                    logger.warning(
-                        "Upsert failed for user %s game %s - continuing",
-                        bgguser,
-                        game_data.get("name"),
-                    )
+            await store_collection(db_pool, logger, user_id, games)
             summary["synced"] += 1
 
         except Exception as e:

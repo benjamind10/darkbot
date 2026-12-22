@@ -1,0 +1,307 @@
+import asyncio
+import contextlib
+import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from utils.boardgames import (
+    BGGAuthError,
+    process_bgg_users,
+    prune_user_boardgames,
+    store_collection,
+    upsert_boardgame,
+)
+
+TOKEN = "test-token"
+LOG = logging.getLogger("test")
+
+
+def _items(*ids):
+    body = "".join(
+        f'<item objectid="{i}"><name>Game {i}</name><status own="1"/>'
+        f'<stats minplayers="2" maxplayers="4" minplaytime="30" maxplaytime="60"/>'
+        f"<numplays>0</numplays></item>"
+        for i in ids
+    )
+    return f'<items totalitems="{len(ids)}">{body}</items>'
+
+
+def _game(bggid, name="Game"):
+    return {
+        "name": name,
+        "bggid": bggid,
+        "avgrating": 7.0,
+        "own": True,
+        "prevowned": False,
+        "fortrade": False,
+        "want": False,
+        "wanttoplay": False,
+        "wanttobuy": False,
+        "wishlist": False,
+        "preordered": False,
+        "minplayers": 2,
+        "maxplayers": 4,
+        "minplaytime": 30,
+        "maxplaytime": 60,
+        "numplays": 0,
+    }
+
+
+@pytest.fixture
+def spies(monkeypatch):
+    upsert = AsyncMock()
+    prune = AsyncMock(return_value=1)
+    monkeypatch.setattr("utils.boardgames.upsert_boardgame", upsert)
+    monkeypatch.setattr("utils.boardgames.prune_user_boardgames", prune)
+    return SimpleNamespace(upsert=upsert, prune=prune)
+
+
+def _users(mock_db_pool, *users):
+    cursor = mock_db_pool.connection_obj.cursor.return_value.__aenter__.return_value
+    cursor.fetchall.return_value = list(users)
+
+
+async def _sync(mock_db_pool):
+    return await process_bgg_users(mock_db_pool, MagicMock(), LOG, api_token=TOKEN, request_delay=0)
+
+
+@pytest.mark.asyncio
+async def test_store_collection_prunes_with_every_fetched_id(mock_db_pool, spies):
+    result = await store_collection(mock_db_pool, LOG, 7, [_game("1"), _game("2"), _game("3")])
+
+    spies.prune.assert_awaited_once_with(mock_db_pool, LOG, 7, [1, 2, 3])
+    assert result == {"upserted": 3, "failed": 0, "pruned": 1}
+
+
+@pytest.mark.asyncio
+async def test_store_collection_keeps_a_game_whose_upsert_failed(mock_db_pool, spies):
+    async def _upsert(db_pool, logger, game_data):
+        if game_data["bggid"] == "2":
+            raise RuntimeError("db hiccup")
+
+    spies.upsert.side_effect = _upsert
+
+    result = await store_collection(mock_db_pool, LOG, 7, [_game("1"), _game("2"), _game("3")])
+
+    assert spies.prune.await_args.args[3] == [1, 2, 3]
+    assert result["failed"] == 1 and result["upserted"] == 2
+
+
+@pytest.mark.asyncio
+async def test_store_collection_leaves_unparsable_id_out_of_keep_list(mock_db_pool, spies):
+    result = await store_collection(mock_db_pool, LOG, 7, [_game("N/A"), _game("5")])
+
+    assert spies.prune.await_args.args[3] == [5]
+    assert result["upserted"] == 2
+
+
+@pytest.mark.asyncio
+async def test_store_collection_with_no_games_prunes_nothing(mock_db_pool, spies):
+    result = await store_collection(mock_db_pool, LOG, 7, [])
+
+    spies.prune.assert_not_awaited()
+    assert result == {"upserted": 0, "failed": 0, "pruned": 0}
+
+
+@pytest.mark.asyncio
+async def test_prune_with_empty_keep_list_issues_no_sql(mock_db_pool):
+    assert await prune_user_boardgames(mock_db_pool, LOG, 7, []) == 0
+
+    mock_db_pool.connection.assert_not_called()
+    mock_db_pool.cursor.execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_prune_calls_the_sql_function_and_returns_the_count(mock_db_pool):
+    mock_db_pool.cursor.fetchone.return_value = (2,)
+
+    assert await prune_user_boardgames(mock_db_pool, LOG, 7, [1, 2, 3]) == 2
+
+    sql, params = mock_db_pool.cursor.execute.await_args.args
+    assert "prune_user_boardgames" in sql
+    assert params == (7, [1, 2, 3])
+
+
+@pytest.mark.asyncio
+async def test_upsert_passes_maxplaytime_as_the_17th_parameter(mock_db_pool):
+    await upsert_boardgame(mock_db_pool, LOG, {"userid": 7, **_game("1")})
+
+    sql, params = mock_db_pool.cursor.execute.await_args.args
+    assert len(params) == 17
+    assert params[15] == 0 and params[16] == 60
+    assert sql.count("%s") == 17
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fetched",
+    [
+        (None, 202),
+        (None, 429),
+        (None, 503),
+        (None, 401),
+        (None, 403),
+        ("<errors><error><message>Invalid username specified</message></error></errors>", 200),
+        ('<items totalitems="0"/>', 200),
+        ("not xml at all", 200),
+        RuntimeError("boom"),
+    ],
+)
+async def test_failed_or_empty_fetch_never_prunes(mock_db_pool, spies, monkeypatch, fetched):
+    _users(mock_db_pool, (1, "UserA"), (2, "UserB"))
+    if isinstance(fetched, Exception):
+        fetch = AsyncMock(side_effect=fetched)
+    else:
+        fetch = AsyncMock(return_value=fetched)
+    monkeypatch.setattr("utils.boardgames.fetch_bgg_collection", fetch)
+    monkeypatch.setattr("utils.boardgames.set_bgg_private", AsyncMock())
+
+    with contextlib.suppress(BGGAuthError):
+        await _sync(mock_db_pool)
+
+    spies.prune.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_one_users_5xx_does_not_stop_the_next_user_being_pruned(
+    mock_db_pool, spies, monkeypatch
+):
+    _users(mock_db_pool, (1, "UserA"), (2, "UserB"))
+    fetch = AsyncMock(side_effect=[(None, 503), (_items(1, 2, 3), 200)])
+    monkeypatch.setattr("utils.boardgames.fetch_bgg_collection", fetch)
+
+    summary = await _sync(mock_db_pool)
+
+    spies.prune.assert_awaited_once_with(mock_db_pool, LOG, 2, [1, 2, 3])
+    assert summary["synced"] == 1 and summary["failed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_sync_prunes_games_missing_from_a_good_fetch(mock_db_pool, monkeypatch):
+    _users(mock_db_pool, (1, "UserA"))
+    monkeypatch.setattr(
+        "utils.boardgames.fetch_bgg_collection", AsyncMock(return_value=(_items(1, 2, 3), 200))
+    )
+    monkeypatch.setattr("utils.boardgames.upsert_boardgame", AsyncMock())
+    prune = AsyncMock(return_value=1)
+    monkeypatch.setattr("utils.boardgames.prune_user_boardgames", prune)
+
+    await _sync(mock_db_pool)
+
+    assert prune.await_args.args[2:] == (1, [1, 2, 3])
+
+
+def _cog(bot, token=TOKEN):
+    from bot.cogs.BoardGames import BoardGames
+
+    bot.config = SimpleNamespace(services=SimpleNamespace(bgg_cookie=None, bgg_api_token=token))
+    return BoardGames(bot)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [BGGAuthError("bad token"), RuntimeError("boom")])
+async def test_daily_body_swallows_errors(bot, monkeypatch, error):
+    cog = _cog(bot)
+    process = AsyncMock(side_effect=error)
+    monkeypatch.setattr("bot.cogs.BoardGames.bg_utils.process_bgg_users", process)
+
+    await cog.daily_library_sync.coro(cog)
+
+    process.assert_awaited_once()
+    assert not cog.daily_library_sync.is_being_cancelled()
+    assert not cog._sync_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_daily_sync_waits_for_a_manual_sync_holding_the_lock(bot, monkeypatch):
+    cog = _cog(bot)
+    release = asyncio.Event()
+    started = []
+
+    async def _process(*args, **kwargs):
+        started.append(1)
+        await release.wait()
+        return {}
+
+    monkeypatch.setattr("bot.cogs.BoardGames.bg_utils.process_bgg_users", _process)
+    monkeypatch.setattr("bot.cogs.BoardGames.send_for_context", AsyncMock())
+    ctx = SimpleNamespace(interaction=None, command="manualbggupdate")
+
+    manual = asyncio.create_task(cog.manual_bgg_update.callback(cog, ctx))
+    await asyncio.sleep(0)
+    daily = asyncio.create_task(cog.daily_library_sync.coro(cog))
+    await asyncio.sleep(0)
+
+    assert started == [1]
+
+    release.set()
+    await asyncio.gather(manual, daily)
+    assert started == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_lock_waiter_proceeds_after_holder_raises(bot, monkeypatch):
+    cog = _cog(bot)
+    calls = []
+
+    async def _process(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            await asyncio.sleep(0)
+            raise RuntimeError("holder failed")
+        return {}
+
+    monkeypatch.setattr("bot.cogs.BoardGames.bg_utils.process_bgg_users", _process)
+
+    first = asyncio.create_task(cog.daily_library_sync.coro(cog))
+    await asyncio.sleep(0)
+    second = asyncio.create_task(cog.daily_library_sync.coro(cog))
+    await asyncio.gather(first, second)
+
+    assert calls == [1, 1]
+    assert not cog._sync_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_manual_update_when_locked_replies_already_running(bot, monkeypatch):
+    cog = _cog(bot)
+    process = AsyncMock()
+    send = AsyncMock()
+    monkeypatch.setattr("bot.cogs.BoardGames.bg_utils.process_bgg_users", process)
+    monkeypatch.setattr("bot.cogs.BoardGames.send_for_context", send)
+    ctx = SimpleNamespace(interaction=None, command="manualbggupdate")
+
+    async with cog._sync_lock:
+        await cog.manual_bgg_update.callback(cog, ctx)
+
+    process.assert_not_awaited()
+    send.assert_awaited_once()
+    assert send.await_args.args[1] == "A BGG sync is already running."
+
+
+@pytest.mark.asyncio
+async def test_cog_load_starts_loop_only_with_a_token(bot, monkeypatch):
+    with_token = _cog(bot)
+    start = MagicMock()
+    monkeypatch.setattr(with_token.daily_library_sync, "start", start)
+    bot.logger = MagicMock()
+    await with_token.cog_load()
+    start.assert_called_once()
+
+    without_token = _cog(bot, token=None)
+    start = MagicMock()
+    monkeypatch.setattr(without_token.daily_library_sync, "start", start)
+    await without_token.cog_load()
+    start.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cog_unload_cancels_the_loop(bot, monkeypatch):
+    cog = _cog(bot)
+    cancel = MagicMock()
+    monkeypatch.setattr(cog.daily_library_sync, "cancel", cancel)
+
+    await cog.cog_unload()
+
+    cancel.assert_called_once()
