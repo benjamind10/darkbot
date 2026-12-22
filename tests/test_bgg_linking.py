@@ -10,6 +10,7 @@ from discord.ext import commands
 from utils import boardgames as bg
 from utils.boardgames import (
     API2_BASE_URL,
+    CLEAR_OTHER_BGG_GAMES_SQL,
     LINK_BGG_USER_SQL,
     UNLINK_BGG_USER_SQL,
     link_bgg_user,
@@ -212,7 +213,12 @@ def test_link_sql_replaces_name_and_keeps_isenabled():
 async def test_link_bgg_user_passes_params_and_returns_id(mock_db_pool):
     mock_db_pool.cursor.fetchone.return_value = (9,)
     assert await link_bgg_user(mock_db_pool, LOGGER, 5, "Bob", "NewName") == 9
-    assert _executed(mock_db_pool) == [(LINK_BGG_USER_SQL, ("Bob", 5, "NewName"))]
+    assert _executed(mock_db_pool) == [
+        (CLEAR_OTHER_BGG_GAMES_SQL, (5, "NewName")),
+        (LINK_BGG_USER_SQL, ("Bob", 5, "NewName")),
+    ]
+    assert mock_db_pool.connection.call_count == 1
+    assert "lower(bgguser) IS DISTINCT FROM lower(%s)" in CLEAR_OTHER_BGG_GAMES_SQL
 
 
 @pytest.mark.asyncio

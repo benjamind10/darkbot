@@ -21,6 +21,14 @@ UPDATE users
 SET bggprivate = %s::boolean, datemodified = CURRENT_TIMESTAMP
 WHERE id = %s::integer;
 """
+# Runs before LINK_BGG_USER_SQL: games stored under a different BGG name are not the new account's.
+CLEAR_OTHER_BGG_GAMES_SQL = """
+DELETE FROM boardgames
+WHERE userid = (
+    SELECT id FROM users
+    WHERE discorduser = %s AND lower(bgguser) IS DISTINCT FROM lower(%s)
+);
+"""
 LINK_BGG_USER_SQL = """
 INSERT INTO users (name, discorduser, bgguser)
 VALUES (%s, %s, %s)
@@ -487,10 +495,11 @@ async def bgg_name_linked_to_other(db_pool, logger, discord_id: int, bgguser: st
 
 
 async def link_bgg_user(db_pool, logger, discord_id: int, name: str, bgguser: str) -> int:
-    """Upsert the member's own row with this BGG name; returns the user id."""
+    """Link this BGG name to the member, dropping games stored under another name; returns the user id."""
     try:
         async with db_pool.connection() as conn:
             async with conn.cursor() as cursor:
+                await cursor.execute(CLEAR_OTHER_BGG_GAMES_SQL, (discord_id, bgguser))
                 await cursor.execute(LINK_BGG_USER_SQL, (name, discord_id, bgguser))
                 row = await cursor.fetchone()
         logger.info("Linked discord user %s to BGG user %s", discord_id, bgguser)
