@@ -20,7 +20,11 @@ from utils.library import (
     find_event_games,
     find_owners,
     find_playable,
+    find_similar,
+    find_trades,
     linked_members,
+    owners_by_game,
+    resolve_library_game,
     suggest_games,
     suggest_tags,
 )
@@ -460,6 +464,11 @@ class BoardGames(commands.Cog):
             self.bot.logger.exception(f"Error fetching BGG collection for {username}: {e}")
             await send_for_context(ctx, "An error occurred during fetch.")
 
+    VISIBILITY_NOTICE = (
+        "Your games, wishlist and trade list are visible to everyone in this server. "
+        "Use bgunlink to remove them."
+    )
+
     @commands.hybrid_command(
         name="bglink", help="Link your own BGG account. Example: !bglink MyBggName"
     )
@@ -550,11 +559,14 @@ class BoardGames(commands.Cog):
                 self.bot.logger.exception(f"Error storing collection for {bgg_username}: {e}")
                 await send_for_context(
                     ctx,
-                    f"Linked {bgg_username}, but syncing the collection failed. It will sync at the next daily update.",
+                    f"Linked {bgg_username}, but syncing the collection failed. It will sync at the next daily update. {self.VISIBILITY_NOTICE}",
                 )
                 return
 
-        await send_for_context(ctx, f"Linked {bgg_username} - {result['upserted']} games synced.")
+        await send_for_context(
+            ctx,
+            f"Linked {bgg_username} - {result['upserted']} games synced. {self.VISIBILITY_NOTICE}",
+        )
 
     @commands.hybrid_command(
         name="bgunlink", help="Unlink your BGG account and remove your stored library."
@@ -939,6 +951,161 @@ class BoardGames(commands.Cog):
     ) -> list[app_commands.Choice[str]]:
         """Suggest the BGG mechanics of games in the community library."""
         return await self._suggested_tags("mechanics", current)
+
+    @commands.hybrid_command(
+        name="bgtrades", help="List games a member offers for trade that another member wants."
+    )
+    async def bg_trades(self, ctx):
+        """
+        Lists games one linked member offers for trade and another wants.
+
+        Args:
+            ctx (commands.Context): The command context.
+        """
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await defer_if_interaction(ctx)
+
+        try:
+            games = await find_trades(self.bot.db_pool)
+        except Exception as e:
+            self.bot.logger.exception(f"Error finding trades: {e}")
+            await send_for_context(ctx, self.LIBRARY_ERROR_MESSAGE)
+            return
+
+        if not games:
+            await send_for_context(
+                ctx, "No linked member offers a game for trade that another linked member wants."
+            )
+            return
+
+        lines = [
+            f"{game['name']}: {offerer} → {', '.join(wanting)}"
+            for game in games
+            for offerer, wanting in game["trades"]
+        ]
+        title = f"Possible trades{self._shown_of(len(games), games[0]['total'])}"
+        await self._send_paginated_embeds(
+            ctx, lines, title, self.bot.embed_color, **self.LIBRARY_PAGE
+        )
+
+    MAX_TITLE_NAME = 200
+
+    @commands.hybrid_command(
+        name="bgsimilar", help="List community games similar to one. Example: !bgsimilar Catan"
+    )
+    async def bg_similar(self, ctx, *, game: str):
+        """
+        Lists owned games that share the most mechanics and categories with a library game.
+
+        Args:
+            ctx (commands.Context): The command context.
+            game (str): The game's BGG ID, or part of its name.
+        """
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await defer_if_interaction(ctx)
+
+        try:
+            target = await resolve_library_game(self.bot.db_pool, game)
+            has_facts = False
+            similar = []
+            if target is not None:
+                has_facts = bool(await stored_game_facts(self.bot.db_pool, [target["bggid"]]))
+            if target is not None and has_facts:
+                similar = await find_similar(self.bot.db_pool, target["bggid"])
+        except Exception as e:
+            self.bot.logger.exception(f"Error finding games similar to {game}: {e}")
+            await send_for_context(ctx, self.LIBRARY_ERROR_MESSAGE)
+            return
+
+        if target is None:
+            await send_for_context(
+                ctx,
+                f"No game in the community library matches '{game[: self.MAX_FILTER_TEXT]}'.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        name = target["name"][: self.MAX_TITLE_NAME]
+        if not has_facts:
+            await send_for_context(
+                ctx,
+                f"We do not have the details of {name} yet, so it cannot be compared. "
+                "Details arrive with the daily sync.",
+            )
+            return
+        if not similar:
+            await send_for_context(
+                ctx,
+                f"No other game in the community library shares a mechanic or category with {name}."
+                f"{self.MISSING_DETAILS_NOTE}",
+            )
+            return
+
+        lines = []
+        unknown = similar[0]["unknown_facts"]
+        if unknown:
+            lines.append(
+                f"*Owned games not compared because we do not have their details: {unknown} "
+                "(details arrive with the daily sync).*"
+            )
+        lines.extend(f"{self._owners_line(g)}\nShares {', '.join(g['shared'])}" for g in similar)
+        await self._send_paginated_embeds(
+            ctx, lines, f"Games similar to {name}", self.bot.embed_color, **self.LIBRARY_PAGE
+        )
+
+    bg_similar.autocomplete("game")(suggest_game_ids)
+
+    HOT_PAGE = {"max_lines": 25, "max_length": 3900}
+
+    @commands.hybrid_command(
+        name="bghot", help="List the games that are hot on BGG and who in the community owns them."
+    )
+    async def bg_hot(self, ctx):
+        """
+        Lists BGG's hot games, marking the ones linked members own.
+
+        Args:
+            ctx (commands.Context): The command context.
+        """
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await defer_if_interaction(ctx)
+
+        if not await self._ensure_bgg_token(ctx):
+            return
+
+        games, status = await bg_utils.fetch_hot_games(
+            self.bot.http_session, self.bot.logger, api_token=self._bgg_api_token()
+        )
+        if not games:
+            message = "BoardGameGeek did not answer with its hot list. Try again later."
+            if status == 429:
+                message = (
+                    "BoardGameGeek did not answer because it is limiting requests right now. "
+                    "Try again in a minute."
+                )
+            elif status in (401, 403):
+                message = (
+                    f"BoardGameGeek did not answer because it rejected the request ({status}); "
+                    "the bot's BGG API token may be invalid or expired."
+                )
+            await send_for_context(ctx, message)
+            return
+
+        title = "Hot games on BoardGameGeek"
+        try:
+            owners = await owners_by_game(self.bot.db_pool, [g["bggid"] for g in games])
+        except Exception as e:
+            self.bot.logger.exception(f"Error finding owners of the hot games: {e}")
+            owners = {}
+            title += " - could not check who owns them"
+
+        lines = []
+        for g in games:
+            line = f"**{g['rank'] or '-'}.** {g['name']} (ID {g['bggid']})"
+            if g["bggid"] in owners:
+                line += f" - **owned by {', '.join(owners[g['bggid']])}**"
+            lines.append(line)
+        await self._send_paginated_embeds(ctx, lines, title, self.bot.embed_color, **self.HOT_PAGE)
 
     @commands.hybrid_command(
         name="manualbggupdate", help="Trigger manual BGG update for all users (owner only)."

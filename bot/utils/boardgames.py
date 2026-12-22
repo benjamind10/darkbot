@@ -344,6 +344,49 @@ async def fetch_bgg_things(
     return {}, status
 
 
+def parse_hot_games(xml_data: str | None) -> list[dict] | None:
+    """Parse BGG's hot list in BGG's order; None when the reply is not a hot list."""
+    try:
+        root = ET.fromstring(xml_data or "")
+    except ET.ParseError:
+        return None
+    if root.tag != "items":
+        return None
+
+    games = []
+    for item in root.findall("item"):
+        bggid = safe_convert(item.get("id"), None)
+        name = _element_value(item, "name")
+        if bggid is not None and name:
+            games.append({"rank": safe_convert(item.get("rank"), None), "bggid": bggid, "name": name})
+    return games
+
+
+async def fetch_hot_games(
+    session: aiohttp.ClientSession, logger, api_token: str | None = None
+) -> tuple[list[dict] | None, int | None]:
+    """Fetch the board games BGG lists as hot; returns (games or None, HTTP status or None)."""
+    try:
+        async with session.get(
+            f"{API2_BASE_URL}hot",
+            headers=build_bgg_lookup_headers(None, api_token),
+            params={"type": "boardgame"},
+        ) as response:
+            status = response.status
+            if status == 200:
+                body = await response.text()
+                games = parse_hot_games(body)
+                if games is None:
+                    logger.warning("BGG sent no hot list: %s", body[:200])
+                return games, 200
+    except (aiohttp.ClientError, TimeoutError) as e:
+        logger.warning("BGG hot list request failed: %r", e)
+        return None, None
+
+    logger.warning("BGG hot list request returned %s", status)
+    return None, status
+
+
 def is_bgg_collection(xml_data: str | None) -> bool:
     """True for a real collection response, even an empty one; False for errors and junk."""
     try:

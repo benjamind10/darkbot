@@ -130,7 +130,26 @@ async def test_link_writes_only_author(bot, mock_http_session, send):
     assert link_calls == [(LINK_BGG_USER_SQL, ("Alice", 42, "AliceBgg"))]
     store.assert_awaited_once()
     assert store.await_args.args[2] == 7
-    assert "1 games synced" in send.await_args.args[1]
+    reply = send.await_args.args[1]
+    assert "1 games synced" in reply
+    assert "games, wishlist and trade list are visible to everyone in this server" in reply
+    assert "bgunlink" in reply
+
+
+@pytest.mark.asyncio
+async def test_link_tells_what_is_visible_even_when_the_first_sync_fails(
+    bot, mock_http_session, send, monkeypatch
+):
+    cog = _cog(bot)
+    bot.db_pool.cursor.fetchone.side_effect = [None, (7,)]
+    mock_http_session.mocked.get(COLLECTION_URL, status=200, body=ITEMS_XML)
+    monkeypatch.setattr(bg, "store_collection", AsyncMock(side_effect=RuntimeError("db down")))
+
+    await cog.bgg_link.callback(cog, _ctx(), "AliceBgg")
+
+    reply = send.await_args.args[1]
+    assert "syncing the collection failed" in reply
+    assert "visible to everyone in this server" in reply
 
 
 @pytest.mark.asyncio

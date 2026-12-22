@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from typing import Literal
 
+from utils.boardgames import MAX_GAME_ID
+
 # Members can store different editions' titles for one game, so owners are matched by id.
 # Parameters: (name pattern, game limit). Rows: (bggid, name, owner, total games).
 OWNERS_SQL = """
@@ -203,6 +205,118 @@ ORDER BY (tag ILIKE %(starts)s) DESC, count(*) DESC, tag
 LIMIT %(limit)s;
 """
 
+# One row per game, member offering it and member wanting it. Members are told apart by id,
+# because two can have the same name.
+# Parameters: (game limit). Rows: (bggid, name, offering users.id, offering member,
+# wanting member, total games).
+TRADES_SQL = """
+WITH linked AS (
+    SELECT bg.bggid, bg.name, u.id AS userid, u.name AS member, bg.fortrade AS offers,
+           (bg.wishlist OR bg.want OR bg.wanttobuy) AS wants
+    FROM boardgames bg
+    JOIN users u ON u.id = bg.userid
+    WHERE u.bgguser IS NOT NULL AND u.isenabled = TRUE
+),
+matches AS (
+    SELECT o.bggid, o.name, o.userid AS offererid, o.member AS offerer,
+           w.userid AS wanterid, w.member AS wanter
+    FROM linked o
+    JOIN linked w ON w.bggid = o.bggid AND w.userid <> o.userid
+    WHERE o.offers AND w.wants
+),
+games AS (
+    SELECT bggid, min(name) AS name,
+           row_number() OVER (ORDER BY min(name), bggid) AS pos,
+           count(*) OVER () AS total
+    FROM matches
+    GROUP BY bggid
+)
+SELECT g.bggid, g.name, m.offererid, m.offerer, m.wanter, g.total
+FROM games g
+JOIN matches m ON m.bggid = g.bggid
+WHERE g.pos <= %s
+ORDER BY g.pos, m.offerer, m.offererid, m.wanter, m.wanterid;
+"""
+
+# Parameters: bggid (or NULL), exact, starts and contains (patterns). Rows: (bggid, name).
+RESOLVE_GAME_SQL = """
+SELECT bg.bggid,
+       coalesce(min(bg.name) FILTER (WHERE bg.name ILIKE %(exact)s),
+                min(bg.name) FILTER (WHERE bg.name ILIKE %(starts)s),
+                min(bg.name) FILTER (WHERE bg.name ILIKE %(contains)s),
+                min(bg.name)) AS name
+FROM boardgames bg
+JOIN users u ON u.id = bg.userid
+WHERE bg.own = TRUE AND u.bgguser IS NOT NULL AND u.isenabled = TRUE
+GROUP BY bg.bggid
+HAVING bg.bggid = %(bggid)s::integer OR bool_or(bg.name ILIKE %(contains)s)
+ORDER BY coalesce(bg.bggid = %(bggid)s::integer, FALSE) DESC,
+         bool_or(bg.name ILIKE %(exact)s) DESC,
+         bool_or(bg.name ILIKE %(starts)s) DESC,
+         count(*) DESC, 2, bg.bggid
+LIMIT 1;
+"""
+
+# A game with no bgg_games row shares nothing here, so it is counted apart as unknown.
+# Parameters: bggid, limit.
+# Rows: (bggid, name, shared mechanics and categories, owner, owned games with no facts).
+SIMILAR_SQL = """
+WITH target AS (
+    SELECT mechanics, categories FROM bgg_games WHERE bggid = %(bggid)s::integer
+),
+facts AS (
+    SELECT bggid, coalesce(bool_or(isexpansion), FALSE) AS isexpansion, max(bggrating) AS rating
+    FROM boardgames
+    GROUP BY bggid
+),
+owned AS (
+    SELECT bg.bggid, bg.name, u.name AS owner, facts.rating
+    FROM boardgames bg
+    JOIN users u ON u.id = bg.userid
+    JOIN facts ON facts.bggid = bg.bggid AND NOT facts.isexpansion
+    WHERE bg.own = TRUE AND u.bgguser IS NOT NULL AND u.isenabled = TRUE
+      AND bg.bggid <> %(bggid)s::integer
+),
+games AS (
+    SELECT bggid, min(name) AS name, max(rating) AS rating
+    FROM owned
+    GROUP BY bggid
+),
+judged AS (
+    SELECT g.*, b.bggid IS NULL AS unknown,
+           ARRAY(SELECT unnest(b.mechanics) INTERSECT SELECT unnest(t.mechanics) ORDER BY 1)
+           || ARRAY(SELECT unnest(b.categories) INTERSECT SELECT unnest(t.categories) ORDER BY 1)
+           AS shared
+    FROM games g
+    CROSS JOIN target t
+    LEFT JOIN bgg_games b ON b.bggid = g.bggid
+),
+ranked AS (
+    SELECT j.*,
+           row_number() OVER (
+               ORDER BY cardinality(j.shared) DESC, j.rating DESC NULLS LAST, j.name, j.bggid
+           ) AS pos
+    FROM judged j
+    WHERE cardinality(j.shared) > 0
+)
+SELECT r.bggid, r.name, r.shared, o.owner,
+       (SELECT count(*) FROM judged WHERE unknown) AS unknown_facts
+FROM ranked r
+JOIN owned o ON o.bggid = r.bggid
+WHERE r.pos <= %(limit)s
+ORDER BY r.pos, o.owner;
+"""
+
+# Parameters: (BGG ids as a list). Rows: (bggid, owner).
+OWNERS_BY_GAME_SQL = """
+SELECT bg.bggid, u.name
+FROM boardgames bg
+JOIN users u ON u.id = bg.userid
+WHERE bg.bggid = ANY(%s::integer[])
+  AND bg.own = TRUE AND u.bgguser IS NOT NULL AND u.isenabled = TRUE
+ORDER BY bg.bggid, u.name;
+"""
+
 
 @dataclass(frozen=True)
 class PickFilters:
@@ -351,3 +465,69 @@ async def suggest_tags(
         "limit": limit,
     }
     return [row[0] for row in await _fetch(db_pool, SUGGEST_TAGS_SQL, params)]
+
+
+async def find_trades(db_pool, limit: int = 25) -> list[dict]:
+    """Games one linked member offers for trade and another wants.
+
+    "trades" lists each offering member with the members who want the game: wishlist, want or
+    want to buy. Each entry also carries "total": how many games matched before the limit.
+    """
+    rows = await _fetch(db_pool, TRADES_SQL, (limit,))
+    games: dict[int, dict] = {}
+    wanting: dict[tuple[int, int], list[str]] = {}
+    for bggid, name, offerer_id, offerer, wanter, total in rows:
+        game = games.setdefault(
+            bggid, {"name": name, "bggid": bggid, "total": int(total), "trades": []}
+        )
+        if (bggid, offerer_id) not in wanting:
+            wanting[bggid, offerer_id] = []
+            game["trades"].append((offerer, wanting[bggid, offerer_id]))
+        wanting[bggid, offerer_id].append(wanter)
+    return list(games.values())
+
+
+def _as_game_id(text: str) -> int | None:
+    if not (text.isascii() and text.isdigit() and len(text) <= len(str(MAX_GAME_ID))):
+        return None
+    return int(text) if int(text) <= MAX_GAME_ID else None
+
+
+async def resolve_library_game(db_pool, text: str) -> dict | None:
+    """The owned game the text means: the one with that BGG id, else the best name match.
+
+    An exact name comes first, then names that start with the text, then the most owned.
+    """
+    text = text.strip()
+    if not text:
+        return None
+    params = {
+        "bggid": _as_game_id(text),
+        "exact": _escape_like(text),
+        "starts": f"{_escape_like(text)}%",
+        "contains": _like_pattern(text),
+    }
+    rows = await _fetch(db_pool, RESOLVE_GAME_SQL, params)
+    return {"name": rows[0][1], "bggid": rows[0][0]} if rows else None
+
+
+async def find_similar(db_pool, bggid: int, limit: int = 10) -> list[dict]:
+    """Owned base games sharing the most mechanics and categories with a game.
+
+    "shared" names what they have in common. Each entry also carries "unknown_facts": how many
+    other owned base games have no stored facts to compare.
+    """
+    rows = await _fetch(db_pool, SIMILAR_SQL, {"bggid": bggid, "limit": limit})
+    entries = _group(rows, 3, ("shared",))
+    for entry in entries:
+        # BGG uses some names, such as Memory, for both a mechanic and a category.
+        entry["shared"] = list(dict.fromkeys(entry["shared"]))
+    return _add_trailing(entries, rows, 4, ("unknown_facts",))
+
+
+async def owners_by_game(db_pool, bggids: list[int]) -> dict[int, list[str]]:
+    """Linked, enabled owners of the given games, keyed by BGG id. Unowned games are absent."""
+    owners: dict[int, list[str]] = {}
+    for bggid, owner in await _fetch(db_pool, OWNERS_BY_GAME_SQL, (list(bggids),)):
+        owners.setdefault(bggid, []).append(owner)
+    return owners
