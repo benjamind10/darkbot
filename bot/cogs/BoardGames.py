@@ -23,6 +23,7 @@ class BoardGames(commands.Cog):
         self.bot = bot
         self.redis = bot.redis_manager
         self._sync_lock = asyncio.Lock()
+        self._library_write_lock = asyncio.Lock()
 
     MISSING_TOKEN_MESSAGE = (
         "BoardGameGeek lookups are unavailable: the bot's BGG API token is not configured."
@@ -50,6 +51,7 @@ class BoardGames(commands.Cog):
                     self.bot.logger,
                     cookie_value=self.bot.config.services.bgg_cookie,
                     api_token=self._bgg_api_token(),
+                    write_lock=self._library_write_lock,
                 )
             self.bot.logger.info("Daily BGG library sync completed: %s", summary)
         except bg_utils.BGGAuthError as e:
@@ -393,38 +395,40 @@ class BoardGames(commands.Cog):
             await send_for_context(ctx, "Failed to verify your BGG account with BGG.")
             return
 
-        try:
-            user_id = await bg_utils.link_bgg_user(
-                self.bot.db_pool,
+        if games:
+            await bg_utils.flag_expansions(
+                self.bot.http_session,
                 self.bot.logger,
-                discord_id,
-                ctx.author.display_name,
                 bgg_username,
+                games,
+                cookie_value=self.bot.config.services.bgg_cookie,
+                api_token=self._bgg_api_token(),
             )
-        except Exception:
-            await send_for_context(ctx, "Failed to link your BGG account.")
-            return
 
-        try:
-            if games:
-                await bg_utils.flag_expansions(
-                    self.bot.http_session,
+        async with self._library_write_lock:
+            try:
+                user_id = await bg_utils.link_bgg_user(
+                    self.bot.db_pool,
                     self.bot.logger,
+                    discord_id,
+                    ctx.author.display_name,
                     bgg_username,
-                    games,
-                    cookie_value=self.bot.config.services.bgg_cookie,
-                    api_token=self._bgg_api_token(),
                 )
-            result = await bg_utils.store_collection(
-                self.bot.db_pool, self.bot.logger, user_id, games
-            )
-        except Exception as e:
-            self.bot.logger.exception(f"Error storing collection for {bgg_username}: {e}")
-            await send_for_context(
-                ctx,
-                f"Linked {bgg_username}, but syncing the collection failed. It will sync at the next daily update.",
-            )
-            return
+            except Exception:
+                await send_for_context(ctx, "Failed to link your BGG account.")
+                return
+
+            try:
+                result = await bg_utils.store_collection(
+                    self.bot.db_pool, self.bot.logger, user_id, games
+                )
+            except Exception as e:
+                self.bot.logger.exception(f"Error storing collection for {bgg_username}: {e}")
+                await send_for_context(
+                    ctx,
+                    f"Linked {bgg_username}, but syncing the collection failed. It will sync at the next daily update.",
+                )
+                return
 
         await send_for_context(ctx, f"Linked {bgg_username} - {result['upserted']} games synced.")
 
@@ -442,9 +446,10 @@ class BoardGames(commands.Cog):
             await defer_if_interaction(ctx)
 
         try:
-            changed = await bg_utils.unlink_bgg_user(
-                self.bot.db_pool, self.bot.logger, ctx.author.id
-            )
+            async with self._library_write_lock:
+                changed = await bg_utils.unlink_bgg_user(
+                    self.bot.db_pool, self.bot.logger, ctx.author.id
+                )
         except Exception:
             await send_for_context(ctx, "Failed to unlink your BGG account.")
             return
@@ -552,6 +557,23 @@ class BoardGames(commands.Cog):
             ctx, lines, title, self.bot.embed_color, **self.LIBRARY_PAGE
         )
 
+    @staticmethod
+    async def _interested_users(event) -> list:
+        """Every interested user, once each.
+
+        discord.py's own paging assumes newest-first pages, but Discord sends the
+        lowest ids first, so past 100 users it repeats people and misses others.
+        """
+        users = {}
+        after = 0
+        while True:
+            page = [u async for u in event.users(limit=100, after=discord.Object(id=after))]
+            users.update((u.id, u) for u in page)
+            last = max((u.id for u in page), default=0)
+            if len(page) < 100 or last <= after:
+                return list(users.values())
+            after = last
+
     @commands.hybrid_command(
         name="eventgames",
         help="List community games for an event's interested members. Example: !eventgames 12345",
@@ -573,9 +595,13 @@ class BoardGames(commands.Cog):
         except (ValueError, discord.NotFound):
             await send_for_context(ctx, f"❌ Event with ID `{event_id}` not found.")
             return
+        except discord.HTTPException as e:
+            self.bot.logger.warning("Could not read event %s: %s", event_id, e)
+            await send_for_context(ctx, "I couldn't read that event. Check that I can see it.")
+            return
 
         try:
-            members = [user async for user in event.users(limit=None) if not user.bot]
+            members = [user for user in await self._interested_users(event) if not user.bot]
         except Exception as e:
             self.bot.logger.exception(f"Error fetching interested users for {event_id}: {e}")
             await send_for_context(ctx, "Failed to fetch the event's interested users.")
@@ -635,15 +661,18 @@ class BoardGames(commands.Cog):
             await send_for_context(ctx, "A BGG sync is already running.")
             return
 
-        await send_for_context(ctx, "Starting manual update of BGG collections. Please wait...")
         try:
             async with self._sync_lock:
+                await send_for_context(
+                    ctx, "Starting manual update of BGG collections. Please wait..."
+                )
                 summary = await bg_utils.process_bgg_users(
                     self.bot.db_pool,
                     self.bot.http_session,
                     self.bot.logger,
                     cookie_value=self.bot.config.services.bgg_cookie,
                     api_token=self._bgg_api_token(),
+                    write_lock=self._library_write_lock,
                 )
             await send_for_context(
                 ctx,

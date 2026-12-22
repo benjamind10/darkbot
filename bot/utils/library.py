@@ -1,5 +1,6 @@
 """Read-only queries over the community board game library stored in Postgres."""
 
+# Members can store different editions' titles for one game, so owners are matched by id.
 # Parameters: (name pattern, game limit). Rows: (bggid, name, owner, total games).
 OWNERS_SQL = """
 WITH owned AS (
@@ -7,13 +8,13 @@ WITH owned AS (
     FROM boardgames bg
     JOIN users u ON u.id = bg.userid
     WHERE bg.own = TRUE AND u.bgguser IS NOT NULL AND u.isenabled = TRUE
-      AND bg.name ILIKE %s
 ),
 games AS (
     SELECT bggid, min(name) AS name,
            row_number() OVER (ORDER BY min(name), bggid) AS pos,
            count(*) OVER () AS total
     FROM owned
+    WHERE name ILIKE %s
     GROUP BY bggid
 )
 SELECT g.bggid, g.name, o.owner, g.total

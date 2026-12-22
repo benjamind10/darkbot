@@ -72,13 +72,15 @@ maximum play times, the member's logged play count as reported in the collection
 
 `bgunlink` deletes the member's stored games and clears their BGG username.
 
-This data stays in DarkBot's database and is used only by the BoardGames cog. No BGG data is sent
+This data stays in DarkBot's database and is used only by the BoardGames cog and the Database cog's
+library listings (`listboardgames`, `bgcount`). No BGG data is sent
 to the Chatgpt cog or to OpenAI.
 
 ## Daily sync
 
 Once a day at 09:00 UTC DarkBot fetches the `collection` of every linked, enabled member, stores
-each game, and deletes stored games that are no longer in that member's collection. A collection
+each game, and deletes stored games that are no longer in that member's collection. An empty
+collection deletes nothing, in case BGG answered wrongly; `bgunlink` clears it. A collection
 BGG refuses as private is marked private and skipped by later syncs until the member runs
 `bglink` again. If BGG rejects
 the bot's own token, the sync stops without changing any member. `manualbggupdate` runs the same

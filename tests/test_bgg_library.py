@@ -279,7 +279,9 @@ class _Event:
         self.users_calls.append(kwargs)
 
         async def gen():
-            for user in self._users:
+            after = getattr(kwargs.get("after"), "id", 0)
+            later = sorted((u for u in self._users if u.id > after), key=lambda u: u.id)
+            for user in later[: kwargs.get("limit")]:
                 yield user
 
         return gen()
@@ -327,7 +329,7 @@ async def test_eventgames_head_count_excludes_bots_and_names_unlinked(bot, send,
 
 @pytest.mark.asyncio
 async def test_eventgames_counts_all_interested_users(bot, send, monkeypatch):
-    event = _Event([_user(i, f"U{i}") for i in range(1, 121)])
+    event = _Event([_user(i, f"U{i}") for i in range(1, 251)])
     linked_mock = AsyncMock(return_value={1: {"id": 9, "name": "U1", "bgguser": "u1"}})
     games_mock = AsyncMock(return_value=[])
     monkeypatch.setattr("bot.cogs.BoardGames.linked_members", linked_mock)
@@ -336,10 +338,9 @@ async def test_eventgames_counts_all_interested_users(bot, send, monkeypatch):
 
     await cog.event_games.callback(cog, _ctx(_guild(event)), "123")
 
-    assert event.users_calls == [{"limit": None}]
-    assert len(linked_mock.await_args.args[1]) == 120
-    games_mock.assert_awaited_once_with(bot.db_pool, [9], 120)
-    assert "120 interested" in _sent_text(send)
+    assert linked_mock.await_args.args[1] == list(range(1, 251))
+    games_mock.assert_awaited_once_with(bot.db_pool, [9], 250)
+    assert "250 interested" in _sent_text(send)
 
 
 @pytest.mark.asyncio
@@ -355,6 +356,14 @@ async def test_eventgames_event_not_found(bot, send, event_id, exc):
     await cog.event_games.callback(cog, _ctx(_guild(exc=exc)), event_id)
     assert send.await_args.args[1] == f"❌ Event with ID `{event_id}` not found."
     bot.db_pool.connection.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_eventgames_explains_an_event_it_cannot_read(bot, send):
+    exc = discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "Missing Access")
+    cog = _cog(bot)
+    await cog.event_games.callback(cog, _ctx(_guild(exc=exc)), "123")
+    assert "couldn't read that event" in send.await_args.args[1]
 
 
 @pytest.mark.asyncio

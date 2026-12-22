@@ -10,6 +10,7 @@ from utils.boardgames import (
     SYNC_REQUEST_DELAY,
     BGGAuthError,
     flag_expansions,
+    parse_bgg_collection,
     process_bgg_users,
     prune_user_boardgames,
     store_collection,
@@ -365,3 +366,80 @@ async def test_sync_spaces_every_request_and_waits_longer_on_rate_limits(
     assert fetch.await_count == 4
     assert [c.args[0] for c in sleep.await_args_list] == [SYNC_REQUEST_DELAY] * 3
     assert all(c.kwargs["backoff"] == SYNC_BACKOFF for c in fetch.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_sync_leaves_a_member_who_relinked_meanwhile_alone(mock_db_pool, spies, monkeypatch):
+    _users(mock_db_pool, (1, "OldName"), (2, "UserB"))
+    monkeypatch.setattr(
+        "utils.boardgames.fetch_bgg_collection", AsyncMock(return_value=(_items(1), 200))
+    )
+    unchanged = AsyncMock(side_effect=lambda pool, user_id, name: user_id == 2)
+    monkeypatch.setattr("utils.boardgames.bgg_name_unchanged", unchanged)
+
+    summary = await _sync(mock_db_pool)
+
+    assert summary["synced"] == 1
+    spies.prune.assert_awaited_once_with(mock_db_pool, LOG, 2, [1])
+
+
+@pytest.mark.asyncio
+async def test_relinked_member_is_not_marked_private_for_the_old_account(
+    mock_db_pool, spies, monkeypatch
+):
+    _users(mock_db_pool, (1, "OldName"), (2, "UserB"))
+    fetch = AsyncMock(side_effect=[(None, 403), (_items(1), 200), (_items(), 200)])
+    monkeypatch.setattr("utils.boardgames.fetch_bgg_collection", fetch)
+    unchanged = AsyncMock(side_effect=lambda pool, user_id, name: user_id == 2)
+    monkeypatch.setattr("utils.boardgames.bgg_name_unchanged", unchanged)
+    private = AsyncMock()
+    monkeypatch.setattr("utils.boardgames.set_bgg_private", private)
+
+    await _sync(mock_db_pool)
+
+    private.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_bad_token_plus_an_outage_marks_nobody_private(mock_db_pool, spies, monkeypatch):
+    _users(mock_db_pool, (1, "UserA"), (2, "UserB"))
+    fetch = AsyncMock(side_effect=[(None, 401), (None, 503)])
+    monkeypatch.setattr("utils.boardgames.fetch_bgg_collection", fetch)
+    private = AsyncMock()
+    monkeypatch.setattr("utils.boardgames.set_bgg_private", private)
+
+    with pytest.raises(BGGAuthError):
+        await _sync(mock_db_pool)
+
+    private.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_sync_writes_wait_for_a_link_in_progress(mock_db_pool, spies, monkeypatch):
+    _users(mock_db_pool, (1, "UserA"))
+    monkeypatch.setattr(
+        "utils.boardgames.fetch_bgg_collection", AsyncMock(return_value=(_items(1), 200))
+    )
+    lock = asyncio.Lock()
+    async with lock:
+        sync = asyncio.create_task(
+            process_bgg_users(
+                mock_db_pool, MagicMock(), LOG, api_token=TOKEN, request_delay=0, write_lock=lock
+            )
+        )
+        for _ in range(20):
+            await asyncio.sleep(0)
+        spies.upsert.assert_not_awaited()
+    await sync
+    spies.upsert.assert_awaited_once()
+
+
+def test_copies_of_one_game_merge_and_stay_owned():
+    xml = (
+        '<items><item objectid="13"><name>Catan</name><status own="1"/><numplays>3</numplays></item>'
+        '<item objectid="13"><name>Catan</name><status own="0" prevowned="1"/>'
+        "<numplays>0</numplays></item></items>"
+    )
+    games = parse_bgg_collection(xml)
+    assert len(games) == 1
+    assert games[0]["own"] and games[0]["prevowned"] and games[0]["numplays"] == 3

@@ -20,6 +20,19 @@ BGG_API_HEADERS = {
     "Cache-Control": "no-cache",
     "Pragma": "no-cache",
 }
+# Differ between a member's copies of one game: the status flags, their rating and play count.
+COPY_FIELDS = (
+    "avgrating",
+    "own",
+    "prevowned",
+    "fortrade",
+    "want",
+    "wanttoplay",
+    "wanttobuy",
+    "wishlist",
+    "preordered",
+    "numplays",
+)
 SET_BGG_PRIVATE_SQL = """
 UPDATE users
 SET bggprivate = %s::boolean, datemodified = CURRENT_TIMESTAMP
@@ -49,6 +62,9 @@ UNLINK_BGG_USER_SQL = (
     "DELETE FROM boardgames WHERE userid = (SELECT id FROM users WHERE discorduser = %s);",
     "UPDATE users SET bgguser = NULL, bggprivate = FALSE WHERE discorduser = %s AND bgguser IS NOT NULL RETURNING id;",
 )
+
+
+STILL_LINKED_SQL = "SELECT 1 FROM users WHERE id = %s AND bgguser = %s;"
 
 
 class BGGAuthError(Exception):
@@ -94,17 +110,21 @@ async def search_bgg_games(
 ) -> tuple[list[dict[str, str]], str | None, int | None]:
     search_url = f"{API2_BASE_URL}search"
 
-    async with session.get(
-        search_url,
-        headers=add_bgg_auth_header({"User-Agent": BGG_USER_AGENT}, api_token),
-        params={"query": search_query, "type": "boardgame,boardgameexpansion"},
-    ) as response:
-        if response.status == 200:
-            games = parse_bgg_search(await response.text())
-            return games, "xml", 200
+    try:
+        async with session.get(
+            search_url,
+            headers=add_bgg_auth_header({"User-Agent": BGG_USER_AGENT}, api_token),
+            params={"query": search_query, "type": "boardgame,boardgameexpansion"},
+        ) as response:
+            if response.status == 200:
+                games = parse_bgg_search(await response.text())
+                return games, "xml", 200
 
-        logger.warning("BGG XML search failed, status: %s", response.status)
-        return [], "xml", response.status
+            logger.warning("BGG XML search failed, status: %s", response.status)
+            return [], "xml", response.status
+    except (aiohttp.ClientError, TimeoutError) as e:
+        logger.warning("BGG XML search failed: %r", e)
+        return [], "xml", None
 
 
 def parse_bgg_error(xml_data: str) -> str | None:
@@ -247,19 +267,42 @@ async def fetch_bgg_things(
     game_ids: list[str],
     logger,
     api_token: str | None = None,
-) -> tuple[dict[str, dict[str, object]], int]:
+) -> tuple[dict[str, dict[str, object]], int | None]:
     """Fetch details for up to MAX_THING_IDS games in one request, keyed by BGG id."""
-    async with session.get(
-        f"{API2_BASE_URL}thing",
-        headers=build_bgg_lookup_headers(None, api_token),
-        params={"id": ",".join(game_ids[:MAX_THING_IDS]), "stats": 1},
-    ) as response:
-        status = response.status
-        if status == 200:
-            return parse_bgg_things(await response.text()), 200
+    try:
+        async with session.get(
+            f"{API2_BASE_URL}thing",
+            headers=build_bgg_lookup_headers(None, api_token),
+            params={"id": ",".join(game_ids[:MAX_THING_IDS]), "stats": 1},
+        ) as response:
+            status = response.status
+            if status == 200:
+                return parse_bgg_things(await response.text()), 200
+    except (aiohttp.ClientError, TimeoutError) as e:
+        logger.warning("BGG thing lookup for %d games failed: %r", len(game_ids), e)
+        return {}, None
 
     logger.warning("BGG thing lookup for %d games returned %s", len(game_ids), status)
     return {}, status
+
+
+def is_bgg_collection(xml_data: str | None) -> bool:
+    """True for a real collection response, even an empty one; False for errors and junk."""
+    try:
+        return ET.fromstring(xml_data or "").tag == "items"
+    except ET.ParseError:
+        return False
+
+
+def _merge_copies(items: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Fold entries for the same game into one; BGG lists each copy a member tracks separately."""
+    merged: dict[object, dict[str, object]] = {}
+    for item in items:
+        first = merged.setdefault(item["bggid"], item)
+        if first is not item:
+            for field in COPY_FIELDS:
+                first[field] = max(first[field], item[field])
+    return list(merged.values())
 
 
 def parse_bgg_collection(xml_data: str) -> list[dict[str, object]]:
@@ -308,7 +351,7 @@ def parse_bgg_collection(xml_data: str) -> list[dict[str, object]]:
             }
         )
 
-    return items
+    return _merge_copies(items)
 
 
 async def fetch_bgg_collection(
@@ -514,13 +557,8 @@ async def flag_expansions(
         subtype="boardgameexpansion",
     )
     expansion_ids = None
-    if status == 200 and xml_data:
-        try:
-            root = ET.fromstring(xml_data)
-        except ET.ParseError:
-            root = None
-        if root is not None and root.tag == "items":
-            expansion_ids = {item.get("objectid") for item in root.findall("item")}
+    if status == 200 and is_bgg_collection(xml_data):
+        expansion_ids = {item.get("objectid") for item in ET.fromstring(xml_data).findall("item")}
     if expansion_ids is None:
         logger.warning("Could not tell expansions apart for %s (status %s)", username, status)
     for game in games:
@@ -550,6 +588,9 @@ async def verify_bgg_username(
             return "unknown", None
         if bgg_error:
             logger.warning("BGG collection error for %s: %s", username, bgg_error)
+            return "error", None
+        if not is_bgg_collection(xml_data):
+            logger.warning("BGG sent no collection for %s: %s", username, xml_data[:200])
             return "error", None
         return "ok", parse_bgg_collection(xml_data)
     if status in (401, 403):
@@ -734,6 +775,14 @@ async def set_bgg_private(db_pool, logger, user_id: int, is_private: bool = True
         raise
 
 
+async def bgg_name_unchanged(db_pool, user_id: int, bgguser: str) -> bool:
+    """True while the member is still linked to this BGG name."""
+    async with db_pool.connection() as conn:
+        async with conn.cursor() as cursor:
+            await cursor.execute(STILL_LINKED_SQL, (user_id, bgguser))
+            return await cursor.fetchone() is not None
+
+
 async def process_bgg_users(
     db_pool,
     session: aiohttp.ClientSession,
@@ -741,14 +790,20 @@ async def process_bgg_users(
     cookie_value: str | None = None,
     api_token: str | None = None,
     request_delay: float = SYNC_REQUEST_DELAY,
+    write_lock: asyncio.Lock | None = None,
 ) -> dict[str, int]:
     """Sync every non-private user's BGG collection into the database.
 
-    Users are only marked private when BGG rejects *some* (not all) of the
-    requests while a valid-looking token is configured. A missing token, or
-    every user failing with 401/403, means our own credentials are the problem,
-    so the run is aborted with BGGAuthError and no user is flagged.
+    Users are only marked private when BGG answered at least one other request.
+    A missing token, or denials with no successful answer, means our own
+    credentials are the problem, so the run is aborted with BGGAuthError and no
+    user is flagged.
+
+    The run takes minutes, so members can relink or unlink meanwhile. Each write
+    first checks the member's BGG name is unchanged, under ``write_lock``, which
+    callers share with the link and unlink commands.
     """
+    write_lock = write_lock or asyncio.Lock()
     if not has_bgg_token(api_token):
         logger.error("BGG sync aborted: BGG_API_TOKEN is not configured; no users were modified.")
         raise BGGAuthError("BGG API token is not configured (set BGG_API_TOKEN).")
@@ -762,6 +817,7 @@ async def process_bgg_users(
     logger.info("Processing %d users' BGG collections.", len(users))
     summary = {"users": len(users), "synced": 0, "denied": 0, "marked_private": 0, "failed": 0}
     denied: list[tuple[int, str, int]] = []
+    answered = 0
 
     for index, (user_id, bgguser) in enumerate(users):
         if index and request_delay > 0:
@@ -780,6 +836,8 @@ async def process_bgg_users(
             if status in (401, 403):
                 denied.append((user_id, bgguser, status))
                 continue
+            if status == 200:
+                answered += 1
 
             if not xml_data:
                 logger.warning("No data returned for user %s (status %s) - skipping", bgguser, status)
@@ -807,7 +865,11 @@ async def process_bgg_users(
                 api_token=api_token,
                 backoff=SYNC_BACKOFF,
             )
-            await store_collection(db_pool, logger, user_id, games)
+            async with write_lock:
+                if not await bgg_name_unchanged(db_pool, user_id, bgguser):
+                    logger.info("User id=%s is no longer linked to %s - skipping", user_id, bgguser)
+                    continue
+                await store_collection(db_pool, logger, user_id, games)
             summary["synced"] += 1
 
         except Exception as e:
@@ -815,14 +877,14 @@ async def process_bgg_users(
             summary["failed"] += 1
 
     summary["denied"] = len(denied)
-    if denied and len(denied) == len(users):
+    if denied and not answered:
         logger.error(
-            "BGG rejected all %d collection requests (statuses: %s); the API token is probably "
+            "BGG rejected %d collection requests (statuses: %s) and answered none; the API token is probably "
             "invalid or revoked. No users were marked private.",
             len(denied),
             sorted({status for _, _, status in denied}),
         )
-        raise BGGAuthError("BGG rejected every request; check BGG_API_TOKEN.")
+        raise BGGAuthError("BGG accepted no request; check BGG_API_TOKEN.")
 
     for user_id, bgguser, status in denied:
         if has_bgg_cookie(cookie_value):
@@ -834,7 +896,10 @@ async def process_bgg_users(
             )
             continue
         try:
-            await set_bgg_private(db_pool, logger, user_id)
+            async with write_lock:
+                if not await bgg_name_unchanged(db_pool, user_id, bgguser):
+                    continue
+                await set_bgg_private(db_pool, logger, user_id)
             summary["marked_private"] += 1
             logger.warning("User %s (%s) returned %s from BGG - marked private.", user_id, bgguser, status)
         except Exception as mark_exc:

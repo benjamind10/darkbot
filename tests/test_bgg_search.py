@@ -1,10 +1,16 @@
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import pytest
 from utils.bgg_search import fallback_queries, find_bgg_games, normalize_title
-from utils.boardgames import BGG_CREDIT_FOOTER, parse_bgg_things
+from utils.boardgames import (
+    BGG_CREDIT_FOOTER,
+    fetch_bgg_things,
+    parse_bgg_things,
+    search_bgg_games,
+)
 
 LOGGER = logging.getLogger("tests.bgg_search")
 
@@ -188,3 +194,11 @@ async def test_bgsearch_shows_best_match_and_others(bot, bgg, monkeypatch):
     assert embed.title == "**Monopoly**"
     assert embed.fields[0].value == "Aero Monopoly (2000) - ID 2740"
     assert embed.footer.text == BGG_CREDIT_FOOTER
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [aiohttp.ServerDisconnectedError(), TimeoutError()])
+async def test_network_errors_return_empty_results(error):
+    session = SimpleNamespace(get=MagicMock(side_effect=error))
+    assert await fetch_bgg_things(session, ["1"], LOGGER) == ({}, None)
+    assert await search_bgg_games(session, "catan", LOGGER) == ([], "xml", None)

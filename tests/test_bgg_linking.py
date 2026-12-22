@@ -290,3 +290,13 @@ async def test_adduser_refuses_direct_messages():
 
     with pytest.raises(commands.NoPrivateMessage):
         await _run_checks(Database.add_user, _admin_ctx(True, guild=False))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body", ["<html><body>Just a moment...</body></html>", "<items><item", "<message>x</message>"]
+)
+async def test_verify_rejects_a_200_that_is_not_a_collection(mock_http_session, body):
+    mock_http_session.mocked.get(COLLECTION_URL, status=200, body=body)
+    outcome, games = await verify_bgg_username(mock_http_session.session, LOGGER, "typo")
+    assert (outcome, games) == ("error", None)
