@@ -12,6 +12,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from utils import boardgames as bg_utils
+from utils.bgg_guild import fetch_guild_roster, linked_bgg_names
 from utils.bgg_search import find_bgg_games
 from utils.discord_context import defer_if_interaction, send_for_context
 from utils.game_facts import refresh_game_facts, stored_game_facts
@@ -1123,6 +1124,80 @@ class BoardGames(commands.Cog):
                 line += f" - **owned by {', '.join(owners[g['bggid']])}**"
             lines.append(line)
         await self._send_paginated_embeds(ctx, lines, title, self.bot.embed_color, **self.HOT_PAGE)
+
+    MISSING_GUILD_MESSAGE = "The BGG guild is not configured: BGG_GUILD_ID is not set."
+    MAX_NAMES_LINE = 1000
+
+    def _name_lines(self, label: str, names: list[str]) -> list[str]:
+        """The names after a label, split into lines short enough for the paged list."""
+        lines = []
+        line = f"**{label}:**"
+        for i, name in enumerate(names, start=1):
+            text = discord.utils.escape_markdown(name) + ("," if i < len(names) else "")
+            if len(line) + 1 + len(text) > self.MAX_NAMES_LINE:
+                lines.append(line)
+                line = text
+            else:
+                line += f" {text}"
+        return [*lines, line]
+
+    @commands.hybrid_command(
+        name="bgguild", help="List the members of our BGG guild and who has linked their account."
+    )
+    async def bg_guild(self, ctx):
+        """
+        Lists the BGG guild's members, live from BGG, by whether their BGG name is linked.
+
+        Args:
+            ctx (commands.Context): The command context.
+        """
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await defer_if_interaction(ctx)
+
+        guild_id = getattr(self.bot.config.services, "bgg_guild_id", None)
+        if not guild_id:
+            await send_for_context(ctx, self.MISSING_GUILD_MESSAGE)
+            return
+        if not await self._ensure_bgg_token(ctx):
+            return
+
+        roster, status = await fetch_guild_roster(
+            self.bot.http_session, self.bot.logger, guild_id, self._bgg_api_token()
+        )
+        if roster is None:
+            await send_for_context(ctx, self._no_answer_text("the guild roster", status))
+            return
+
+        try:
+            linked_names = await linked_bgg_names(self.bot.db_pool)
+        except Exception as e:
+            self.bot.logger.exception(f"Error reading the linked BGG names: {e}")
+            await send_for_context(ctx, self.LIBRARY_ERROR_MESSAGE)
+            return
+
+        linked = [name for name in roster.members if name.lower() in linked_names]
+        unlinked = [name for name in roster.members if name.lower() not in linked_names]
+        lines = []
+        if len(roster.members) < roster.count:
+            lines.append(
+                f"BGG reports {roster.count} members but listed {len(roster.members)}, "
+                "so this list is incomplete."
+            )
+        lines.append(f"{len(roster.members)} members, {len(linked)} linked")
+        if roster.members:
+            lines.append("")
+        if linked:
+            lines += self._name_lines("Linked", linked)
+        if unlinked:
+            lines += self._name_lines("Not linked", unlinked)
+            lines.append("Run bglink with your BGG name to add your games.")
+        await self._send_paginated_embeds(
+            ctx,
+            lines,
+            f"BGG guild: {roster.name[: self.MAX_TITLE_NAME]}",
+            self.bot.embed_color,
+            **self.LIBRARY_PAGE,
+        )
 
     async def _linked_member(self, ctx, member) -> dict | None:
         """The member's stored link, or None after telling the caller why there is none."""

@@ -12,6 +12,7 @@ could trade with whom, which games are similar to one they enjoyed, or what a me
    calls BGG refuses to run and the daily sync does not start.
 2. Apply the schema (`darkbot.sql` for a fresh install, or the files in `migrations/` for an
    existing database — see [deployment.md](deployment.md)).
+3. Optional: set `BGG_GUILD_ID` to the ID of the community's BGG guild to enable `bgguild`.
 
 ## Commands
 
@@ -31,6 +32,7 @@ All commands support both prefix (`!`) and slash (`/`) syntax.
 | `bghot` | The board games BGG lists as hot now, live from BGG, with the owners of those the community has. |
 | `bgstats [member]` | A linked member's 10 most played games, and up to 10 games they own with no logged plays, with the full count. Without `[member]` it shows your own. Server only. |
 | `bgplays [member]` | The newest 25 plays a linked member logged on BGG, live from BGG, with their total. Without `[member]` it shows your own. Server only. |
+| `bgguild` | The members of the community's BGG guild, live from BGG, split into those whose BGG name is linked and those whose name is not. Needs `BGG_GUILD_ID`. |
 | `bgsearch <query>` | Search BGG and show the best match (exact title first, then most rated) plus up to four other matches. Misspelled titles fall back to the closest names. |
 | `bginfo <bgg_id>` | Show a card for one game: cover, players, play time, complexity and a link to its BGG page. Library games are answered from the stored facts. Other games are looked up on BGG, unless facts from the last 30 days are stored; older facts are shown only when BGG does not answer. |
 | `bggcollection <bgg_username>` | Show a BGG user's collection live from BGG. |
@@ -55,6 +57,11 @@ BGG collection.
 
 `bgplays` shows the date, the game and how many times it was played. A date BGG does not know is
 shown as `Date unknown`. When BGG does not answer, the reply says so rather than showing no plays.
+
+`bgguild` counts a name as linked when any member linked it, even if that member is disabled or their
+collection is private. BGG sends long member lists in pages; DarkBot waits 5 seconds between them, so
+a large guild takes a while. When BGG lists fewer members than it reports, the reply says the list
+is incomplete. When any page or the database fails, no list is shown.
 
 `bgsimilar` uses the stored game facts. It cannot compare games that have none yet, and says how
 many owned games it left out for that reason. When nothing is similar, it only says that such games
@@ -115,9 +122,13 @@ name:
 `bglink` says so when it links an account. `bgunlink` deletes the stored games and the link, so the
 member no longer appears in any of these commands. Plays stay on BGG.
 
+`bgguild` shows the BGG names of all guild members to anyone who runs it, linked or not, and which of
+those names are linked. It does not say which Discord member linked a name. `bgunlink` does not
+remove a name from this list: it is then shown as not linked.
+
 ## BGG endpoints DarkBot uses
 
-DarkBot calls five BGG XML API2 endpoints, always with the `BGG_API_TOKEN` bearer token:
+DarkBot calls six BGG XML API2 endpoints, always with the `BGG_API_TOKEN` bearer token:
 
 | Endpoint | Used by | Request |
 |----------|---------|---------|
@@ -126,14 +137,17 @@ DarkBot calls five BGG XML API2 endpoints, always with the `BGG_API_TOKEN` beare
 | `https://boardgamegeek.com/xmlapi2/collection` | `bglink`, `bggcollection`, daily sync | `username=<name>&stats=1&subtype=boardgame`; `bglink` and the sync repeat it with `subtype=boardgameexpansion` to tell expansions apart |
 | `https://boardgamegeek.com/xmlapi2/hot` | `bghot` | `type=boardgame` |
 | `https://boardgamegeek.com/xmlapi2/plays` | `bgplays` | `username=<name>`; only the first page, which holds up to 100 plays |
+| `https://boardgamegeek.com/xmlapi2/guild` | `bgguild` | `id=<BGG_GUILD_ID>&members=1&page=<n>`, one request per page of members |
 
 When a BGG session cookie is configured, `collection` requests also send it with `showprivate=1`
 so members with private collections can be synced. The daily sync stores part of each `thing`
-result (see below). What `bgsearch`, `bginfo`, `bggcollection`, `bghot` and `bgplays` fetch is shown
-in the reply and is not stored.
+result (see below). What `bgsearch`, `bginfo`, `bggcollection`, `bghot`, `bgplays` and
+`bgguild` fetch is shown in the reply and is not stored.
 
 From a play, DarkBot reads only the date, the quantity, and the game's id and name. BGG's reply can
 also hold the location, comments and the other players; DarkBot drops those and never shows them.
+
+From a guild, DarkBot reads only its name, the member count and the members' BGG names.
 
 DarkBot does not use the `user` or forum endpoints.
 

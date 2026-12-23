@@ -52,6 +52,7 @@ Copy `bot/.env.example` to `bot/.env` and fill in your values.
 | `BGG_API_TOKEN` | BoardGameGeek XML API2 access token (**required** for all `bg*` commands) |
 | `BGG_AUTH_COOKIE` | BoardGameGeek private collections (preferred) |
 | `BGG_COOKIE` | BoardGameGeek private collections (legacy alias) |
+| `BGG_GUILD_ID` | ID of the BoardGameGeek guild that `bgguild` lists: the number in the address of the guild's page. Empty, `0` or not a number turns the command off |
 | `YOUTUBE_API_KEY` | YouTube API |
 
 Since Fall 2025 BoardGameGeek rejects anonymous XML API2 requests with `401 Unauthorized`. Register an application at https://boardgamegeek.com/applications, create a token, and set it as `BGG_API_TOKEN`; DarkBot sends it as `Authorization: Bearer <token>` on every XML API2 request.
