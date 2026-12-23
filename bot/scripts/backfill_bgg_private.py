@@ -2,7 +2,7 @@
 """Backfill script: mark users whose BGG collection requires auth as private.
 
 This script will:
- - Iterate all users that have a BGG username and are not already marked private
+ - Iterate all linked users that have a BGG username and are not already marked private
  - Call fetch_bgg_collection once and if the returned status is 401/403 mark the
    user as private (bggprivate = TRUE and update datemodified)
 
@@ -132,7 +132,8 @@ async def main(dry_run: bool):
 
     try:
         cur.execute(
-            "SELECT id, bgguser FROM users WHERE bgguser IS NOT NULL AND coalesce(bggprivate, FALSE) = FALSE;"
+            "SELECT id, bgguser FROM users WHERE bgguser IS NOT NULL "
+            "AND coalesce(bggprivate, FALSE) = FALSE AND NOT isimported;"
         )
         users = cur.fetchall()
 

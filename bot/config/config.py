@@ -202,6 +202,7 @@ class ServicesConfig:
     bgg_cookie: str | None = None
     bgg_api_token: str | None = None
     bgg_guild_id: int | None = None
+    bgg_guild_import_enabled: bool = False
 
 
 class Config:
@@ -558,6 +559,9 @@ class Config:
             or self._get_config("BGG_COOKIE", "services.bgg_cookie"),
             bgg_api_token=self._get_config("BGG_API_TOKEN", "services.bgg_api_token"),
             bgg_guild_id=self._get_int_config("BGG_GUILD_ID", "services.bgg_guild_id"),
+            bgg_guild_import_enabled=self._get_bool_config(
+                "BGG_GUILD_IMPORT_ENABLED", "services.bgg_guild_import_enabled"
+            ),
         )
 
     def _get_config(self, env_key: str, file_key: str, default: Any = None) -> Any:

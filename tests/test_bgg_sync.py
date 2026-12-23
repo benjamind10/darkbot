@@ -198,10 +198,12 @@ async def test_sync_prunes_games_missing_from_a_good_fetch(mock_db_pool, monkeyp
     assert prune.await_args.args[2:] == (1, [1, 2, 3])
 
 
-def _cog(bot, token=TOKEN):
+def _cog(bot, token=TOKEN, **services):
     from bot.cogs.BoardGames import BoardGames
 
-    bot.config = SimpleNamespace(services=SimpleNamespace(bgg_cookie=None, bgg_api_token=token))
+    bot.config = SimpleNamespace(
+        services=SimpleNamespace(bgg_cookie=None, bgg_api_token=token, **services)
+    )
     return BoardGames(bot)
 
 
@@ -569,3 +571,111 @@ def test_copies_of_one_game_merge_and_stay_owned():
     games = parse_bgg_collection(xml)
     assert len(games) == 1
     assert games[0]["own"] and games[0]["prevowned"] and games[0]["numplays"] == 3
+
+
+IMPORT_ON = {"bgg_guild_id": 77, "bgg_guild_import_enabled": True}
+IMPORTED = {"members": 22, "imported": 14, "removed": 2, "failed": 1}
+
+
+@pytest.fixture
+def steps(monkeypatch, refresh_facts):
+    """The sync's steps as mocks, with the order they ran in."""
+    order = []
+
+    def _mock(name, result):
+        async def _step(*args, **kwargs):
+            order.append(name)
+            return result
+
+        return AsyncMock(side_effect=_step)
+
+    mocks = SimpleNamespace(
+        order=order,
+        remove=_mock("remove", 3),
+        linked=_mock("linked", SUMMARY),
+        guild=_mock("guild", IMPORTED),
+        facts=_mock("facts", {}),
+    )
+    monkeypatch.setattr("bot.cogs.BoardGames.remove_imported_except", mocks.remove)
+    monkeypatch.setattr("bot.cogs.BoardGames.bg_utils.process_bgg_users", mocks.linked)
+    monkeypatch.setattr("bot.cogs.BoardGames.import_guild_members", mocks.guild)
+    monkeypatch.setattr("bot.cogs.BoardGames.refresh_game_facts", mocks.facts)
+    return mocks
+
+
+@pytest.mark.asyncio
+async def test_import_runs_between_the_linked_members_and_the_facts(bot, steps):
+    cog = _cog(bot, **IMPORT_ON)
+
+    await cog.daily_library_sync.coro(cog)
+
+    assert steps.order == ["linked", "guild", "facts"]
+    steps.guild.assert_awaited_once_with(
+        bot.db_pool, bot.http_session, bot.logger, 77, TOKEN, cog._library_write_lock, True
+    )
+
+
+@pytest.mark.asyncio
+async def test_import_is_told_when_no_linked_member_was_answered(bot, steps):
+    steps.linked.side_effect = None
+    steps.linked.return_value = {**SUMMARY, "synced": 0}
+    cog = _cog(bot, **IMPORT_ON)
+
+    await cog._run_library_sync()
+
+    assert steps.guild.await_args.args[-1] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "services",
+    [{}, {**IMPORT_ON, "bgg_guild_import_enabled": False}, {**IMPORT_ON, "bgg_guild_id": None}],
+)
+async def test_imported_members_are_removed_first_with_the_import_off(bot, steps, services):
+    cog = _cog(bot, **services)
+
+    async def _remove(db_pool, logger, keep):
+        steps.order.append("remove")
+        assert cog._library_write_lock.locked()
+        assert keep == []
+        return 3
+
+    steps.remove.side_effect = _remove
+
+    await cog.daily_library_sync.coro(cog)
+
+    assert steps.order == ["remove", "linked", "facts"]
+    assert not cog._library_write_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_token_does_not_keep_imported_members(bot, steps):
+    steps.linked.side_effect = BGGAuthError("bad token")
+    cog = _cog(bot)
+
+    with pytest.raises(BGGAuthError):
+        await cog._run_library_sync()
+
+    steps.remove.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_removal_does_not_stop_the_sync(bot, steps, caplog):
+    steps.remove.side_effect = RuntimeError("no isimported column")
+    cog = _cog(bot)
+
+    await cog.daily_library_sync.coro(cog)
+
+    assert steps.order == ["linked", "facts"]
+    assert "no isimported column" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_failed_import_does_not_stop_the_facts_pass(bot, steps, caplog):
+    steps.guild.side_effect = RuntimeError("import broke")
+    cog = _cog(bot, **IMPORT_ON)
+
+    await cog.daily_library_sync.coro(cog)
+
+    assert steps.order == ["linked", "facts"]
+    assert "import broke" in caplog.text

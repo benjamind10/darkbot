@@ -12,6 +12,7 @@ from utils.boardgames import (
     API2_BASE_URL,
     CLEAR_OTHER_BGG_GAMES_SQL,
     LINK_BGG_USER_SQL,
+    TAKE_OVER_IMPORTED_SQL,
     UNLINK_BGG_USER_SQL,
     link_bgg_user,
     unlink_bgg_user,
@@ -235,11 +236,36 @@ async def test_link_bgg_user_passes_params_and_returns_id(mock_db_pool):
     mock_db_pool.cursor.fetchone.return_value = (9,)
     assert await link_bgg_user(mock_db_pool, LOGGER, 5, "Bob", "NewName") == 9
     assert _executed(mock_db_pool) == [
+        (TAKE_OVER_IMPORTED_SQL[0], ("NewName",)),
+        (TAKE_OVER_IMPORTED_SQL[1], ("NewName",)),
         (CLEAR_OTHER_BGG_GAMES_SQL, (5, "NewName")),
         (LINK_BGG_USER_SQL, ("Bob", 5, "NewName")),
     ]
     assert mock_db_pool.connection.call_count == 1
     assert "lower(bgguser) IS DISTINCT FROM lower(%s)" in CLEAR_OTHER_BGG_GAMES_SQL
+
+
+def test_linking_takes_over_an_imported_entry_whatever_its_letter_case():
+    games, row = TAKE_OVER_IMPORTED_SQL
+    assert "DELETE FROM boardgames" in games and "DELETE FROM users" in row
+    for sql in TAKE_OVER_IMPORTED_SQL:
+        assert "isimported AND lower(bgguser) = lower(%s)" in sql
+
+
+@pytest.mark.asyncio
+async def test_failed_link_rolls_the_takeover_back(mock_db_pool):
+    async def execute(sql, params=None):
+        if sql == LINK_BGG_USER_SQL:
+            raise RuntimeError("boom")
+
+    mock_db_pool.cursor.execute.side_effect = execute
+    with pytest.raises(RuntimeError):
+        await link_bgg_user(mock_db_pool, LOGGER, 5, "Bob", "NewName")
+
+    assert _executed(mock_db_pool)[0][0] == TAKE_OVER_IMPORTED_SQL[0]
+    assert mock_db_pool.connection.call_count == 1
+    exc_type = mock_db_pool.connection.return_value.__aexit__.await_args.args[0]
+    assert exc_type is RuntimeError
 
 
 @pytest.mark.asyncio

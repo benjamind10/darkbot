@@ -7,12 +7,18 @@ Handles board game related commands, including integration with BoardGameGeek (B
 
 import asyncio
 import datetime
+from typing import Any
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from utils import boardgames as bg_utils
-from utils.bgg_guild import fetch_guild_roster, linked_bgg_names
+from utils.bgg_guild import (
+    fetch_guild_roster,
+    import_guild_members,
+    linked_bgg_names,
+    remove_imported_except,
+)
 from utils.bgg_search import find_bgg_games
 from utils.discord_context import defer_if_interaction, send_for_context
 from utils.game_facts import refresh_game_facts, stored_game_facts
@@ -75,15 +81,64 @@ class BoardGames(commands.Cog):
     async def _before_daily_library_sync(self):
         await self.bot.wait_until_ready()
 
-    async def _run_library_sync(self) -> dict[str, int]:
-        """Sync every member's collection. The caller holds ``_sync_lock``."""
-        return await bg_utils.process_bgg_users(
+    def _import_guild_id(self) -> int | None:
+        """The BGG guild to import members from; None when the import is off."""
+        services = self.bot.config.services
+        if not getattr(services, "bgg_guild_import_enabled", False):
+            return None
+        return getattr(services, "bgg_guild_id", None) or None
+
+    async def _run_library_sync(self) -> dict[str, Any]:
+        """Sync every linked member's collection, then import the BGG guild's other members.
+
+        Returns the linked members' summary with the import's result under ``guild``: None when the
+        import is off, had no complete roster, or raised, which also sets ``guild_error``. The
+        caller holds ``_sync_lock``.
+        """
+        guild_id = self._import_guild_id()
+        if guild_id is None:
+            # Before the linked members, whose sync ends the run when BGG rejects the token.
+            try:
+                async with self._library_write_lock:
+                    await remove_imported_except(self.bot.db_pool, self.bot.logger, [])
+            except Exception as e:
+                self.bot.logger.exception("Removing the imported guild members failed: %s", e)
+
+        summary: dict[str, Any] = await bg_utils.process_bgg_users(
             self.bot.db_pool,
             self.bot.http_session,
             self.bot.logger,
             cookie_value=self.bot.config.services.bgg_cookie,
             api_token=self._bgg_api_token(),
             write_lock=self._library_write_lock,
+        )
+        summary = {**summary, "guild": None}
+        if guild_id is not None:
+            try:
+                summary["guild"] = await import_guild_members(
+                    self.bot.db_pool,
+                    self.bot.http_session,
+                    self.bot.logger,
+                    guild_id,
+                    self._bgg_api_token(),
+                    self._library_write_lock,
+                    summary["synced"] > 0,
+                )
+            except Exception as e:
+                self.bot.logger.exception("BGG guild import failed: %s", e)
+                summary["guild_error"] = True
+        return summary
+
+    def _guild_import_text(self, summary: dict[str, Any]) -> str:
+        """The import's part of the manual update's reply; empty when the import is off."""
+        if self._import_guild_id() is None:
+            return ""
+        if summary.get("guild_error"):
+            return " Guild import failed; the log has the details."
+        if summary["guild"] is None:
+            return " Guild import skipped: BGG did not send a complete roster."
+        return " Guild import: {imported} imported, {removed} removed, {failed} failed.".format(
+            **summary["guild"]
         )
 
     async def _refresh_facts(self) -> None:
@@ -1356,7 +1411,8 @@ class BoardGames(commands.Cog):
                 await send_for_context(
                     ctx,
                     "BGG collections updated: {synced}/{users} synced, {marked_private} marked private, "
-                    "{failed} failed.".format(**summary),
+                    "{failed} failed.".format(**summary)
+                    + self._guild_import_text(summary),
                 )
                 self.bot.logger.info("Manual BGG update completed: %s", summary)
                 await self._refresh_facts()

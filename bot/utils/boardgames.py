@@ -56,6 +56,14 @@ ON CONFLICT (discorduser) DO UPDATE
 SET name = EXCLUDED.name, bgguser = EXCLUDED.bgguser, bggprivate = FALSE
 RETURNING id;
 """
+# Rows the guild import created for this BGG name; games first, because they reference the user.
+TAKE_OVER_IMPORTED_SQL = (
+    """
+DELETE FROM boardgames
+WHERE userid IN (SELECT id FROM users WHERE isimported AND lower(bgguser) = lower(%s));
+""",
+    "DELETE FROM users WHERE isimported AND lower(bgguser) = lower(%s);",
+)
 BGG_NAME_LINKED_ELSEWHERE_SQL = """
 SELECT 1 FROM users
 WHERE lower(bgguser) = lower(%s) AND discorduser <> %s
@@ -786,10 +794,16 @@ async def bgg_name_linked_to_other(db_pool, logger, discord_id: int, bgguser: st
 
 
 async def link_bgg_user(db_pool, logger, discord_id: int, name: str, bgguser: str) -> int:
-    """Link this BGG name to the member, dropping games stored under another name; returns the user id."""
+    """Link this BGG name to the member; returns the user id.
+
+    Games stored under another name are dropped, and so is an entry the guild import made for this
+    name.
+    """
     try:
         async with db_pool.connection() as conn:
             async with conn.cursor() as cursor:
+                for sql in TAKE_OVER_IMPORTED_SQL:
+                    await cursor.execute(sql, (bgguser,))
                 await cursor.execute(CLEAR_OTHER_BGG_GAMES_SQL, (discord_id, bgguser))
                 await cursor.execute(LINK_BGG_USER_SQL, (name, discord_id, bgguser))
                 row = await cursor.fetchone()

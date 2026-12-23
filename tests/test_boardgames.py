@@ -1,7 +1,7 @@
 import logging
 import re
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
@@ -1113,6 +1113,50 @@ async def test_manual_bgg_update_reports_abort_and_changes_nothing(bot, monkeypa
     refresh.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("enabled", "guild", "sentence"),
+    [
+        (False, None, ""),
+        (
+            True,
+            {"members": 22, "imported": 14, "removed": 2, "failed": 1},
+            " Guild import: 14 imported, 2 removed, 1 failed.",
+        ),
+        (True, None, " Guild import skipped: BGG did not send a complete roster."),
+        (True, RuntimeError("boom"), " Guild import failed; the log has the details."),
+    ],
+)
+async def test_manual_bgg_update_reports_the_guild_import(
+    bot, monkeypatch, enabled, guild, sentence
+):
+    from bot.cogs.BoardGames import BoardGames
+
+    bot.config.services.bgg_api_token = TEST_TOKEN
+    bot.config.services.bgg_guild_id = 77
+    bot.config.services.bgg_guild_import_enabled = enabled
+    summary = {"users": 3, "synced": 2, "denied": 0, "marked_private": 0, "failed": 1}
+    send = AsyncMock()
+    imported = AsyncMock(side_effect=[guild])
+    monkeypatch.setattr("bot.cogs.BoardGames.send_for_context", send)
+    monkeypatch.setattr(
+        "bot.cogs.BoardGames.bg_utils.process_bgg_users", AsyncMock(return_value=summary)
+    )
+    monkeypatch.setattr("bot.cogs.BoardGames.import_guild_members", imported)
+    monkeypatch.setattr("bot.cogs.BoardGames.remove_imported_except", AsyncMock(return_value=0))
+    monkeypatch.setattr("bot.cogs.BoardGames.refresh_game_facts", AsyncMock(return_value={}))
+    cog = BoardGames(bot)
+
+    await cog.manual_bgg_update.callback(
+        cog, SimpleNamespace(interaction=None, command="manualbggupdate")
+    )
+
+    assert send.await_args.args[1] == (
+        f"BGG collections updated: 2/3 synced, 0 marked private, 1 failed.{sentence}"
+    )
+    assert imported.await_count == int(enabled)
+
+
 def test_manual_bgg_update_is_owner_only():
     from bot.cogs.BoardGames import BoardGames
 
@@ -1394,6 +1438,25 @@ async def test_process_bgg_users_counts_unknown_user_failed_with_queued_budget(
     assert summary["failed"] == 1 and summary["synced"] == 0
     assert called == []
     assert fetch_kwargs["queued_attempts"] == QUEUED_ATTEMPTS
+
+
+@pytest.mark.asyncio
+async def test_backfill_leaves_imported_members_out(monkeypatch):
+    from bot.scripts import backfill_bgg_private as backfill
+
+    connection = MagicMock()
+    connection.cursor.return_value.fetchall.return_value = []
+    monkeypatch.setattr(backfill, "_get_db_conn", lambda config: connection)
+    monkeypatch.setattr(
+        backfill,
+        "Config",
+        lambda: SimpleNamespace(services=SimpleNamespace(bgg_api_token=TEST_TOKEN, bgg_cookie=None)),
+    )
+
+    await backfill.main(dry_run=True)
+
+    (sql,) = connection.cursor.return_value.execute.call_args.args
+    assert "NOT isimported" in sql
 
 
 @pytest.mark.asyncio

@@ -60,6 +60,7 @@ async def bot(mock_db_pool, mock_http_session, mock_redis):
                 bgg_cookie=None,
                 bgg_api_token=None,
                 bgg_guild_id=None,
+                bgg_guild_import_enabled=False,
             )
         ),
         db_pool=mock_db_pool,
