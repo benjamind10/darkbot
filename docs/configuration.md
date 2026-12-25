@@ -98,7 +98,7 @@ Three SQL schema files must be applied to PostgreSQL:
 | File | Purpose |
 |------|---------|
 | `darkbot.sql` | Core bot tables (users, etc.) |
-| `events_schema.sql` | Event reminders already posted; unused `events` and `event_rsvps` tables |
+| `events_schema.sql` | Event reminders already posted and their game votes; unused `events` and `event_rsvps` tables |
 | `modlog_schema.sql` | Guild config, moderation logs, message cache |
 
 ## Config Classes
