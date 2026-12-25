@@ -7,11 +7,20 @@ Handles board game related commands, including integration with BoardGameGeek (B
 
 import asyncio
 import datetime
+from typing import Any, Literal
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from utils import boardgames as bg_utils
+from utils.bgg_guild import (
+    allow_import,
+    exclude_from_import,
+    fetch_guild_roster,
+    import_guild_members,
+    linked_bgg_names,
+    remove_imported_except,
+)
 from utils.bgg_search import find_bgg_games
 from utils.discord_context import defer_if_interaction, send_for_context
 from utils.game_facts import refresh_game_facts, stored_game_facts
@@ -66,7 +75,9 @@ class BoardGames(commands.Cog):
                 self.bot.logger.info("Daily BGG library sync completed: %s", summary)
                 await self._refresh_facts()
         except bg_utils.BGGAuthError as e:
-            self.bot.logger.error("Daily BGG library sync aborted, no users were changed: %s", e)
+            self.bot.logger.error(
+                "Daily BGG library sync aborted, no linked members were changed: %s", e
+            )
         except Exception as e:
             self.bot.logger.exception("Daily BGG library sync failed: %s", e)
 
@@ -74,15 +85,77 @@ class BoardGames(commands.Cog):
     async def _before_daily_library_sync(self):
         await self.bot.wait_until_ready()
 
-    async def _run_library_sync(self) -> dict[str, int]:
-        """Sync every member's collection. The caller holds ``_sync_lock``."""
-        return await bg_utils.process_bgg_users(
-            self.bot.db_pool,
-            self.bot.http_session,
-            self.bot.logger,
-            cookie_value=self.bot.config.services.bgg_cookie,
-            api_token=self._bgg_api_token(),
-            write_lock=self._library_write_lock,
+    def _import_guild_id(self) -> int | None:
+        """The BGG guild to import members from; None when the import is off."""
+        services = self.bot.config.services
+        if not getattr(services, "bgg_guild_import_enabled", False):
+            return None
+        return getattr(services, "bgg_guild_id", None) or None
+
+    async def _run_library_sync(self) -> dict[str, Any]:
+        """Sync every linked member's collection, then import the BGG guild's other members.
+
+        Returns the linked members' summary with the import's result under ``guild``: None when the
+        import is off, had no complete roster, or raised, which also sets ``guild_error``. When BGG
+        refuses every linked member, the import still runs before the BGGAuthError is raised. The
+        caller holds ``_sync_lock``.
+        """
+        guild_id = self._import_guild_id()
+        if guild_id is None:
+            # Before the linked members, whose sync ends the run when BGG rejects the token.
+            try:
+                async with self._library_write_lock:
+                    await remove_imported_except(self.bot.db_pool, self.bot.logger, [])
+            except Exception as e:
+                self.bot.logger.exception("Removing the imported guild members failed: %s", e)
+
+        refused = None
+        summary: dict[str, Any] = {"synced": 0}
+        try:
+            summary = await bg_utils.process_bgg_users(
+                self.bot.db_pool,
+                self.bot.http_session,
+                self.bot.logger,
+                cookie_value=self.bot.config.services.bgg_cookie,
+                api_token=self._bgg_api_token(),
+                write_lock=self._library_write_lock,
+            )
+        except bg_utils.BGGAuthError as e:
+            if guild_id is None:
+                raise
+            # The token may be fine and every linked collection private. With a bad token the
+            # import gets no roster and changes nothing.
+            refused = e
+        summary = {**summary, "guild": None}
+        if guild_id is not None:
+            try:
+                summary["guild"] = await import_guild_members(
+                    self.bot.db_pool,
+                    self.bot.http_session,
+                    self.bot.logger,
+                    guild_id,
+                    self._bgg_api_token(),
+                    self._library_write_lock,
+                    summary["synced"] > 0,
+                )
+            except Exception as e:
+                self.bot.logger.exception("BGG guild import failed: %s", e)
+                summary["guild_error"] = True
+        if refused is not None:
+            self.bot.logger.info("Guild import after the refused sync: %s", summary["guild"])
+            raise refused
+        return summary
+
+    def _guild_import_text(self, summary: dict[str, Any]) -> str:
+        """The import's part of the manual update's reply; empty when the import is off."""
+        if self._import_guild_id() is None:
+            return ""
+        if summary.get("guild_error"):
+            return " Guild import failed; the log has the details."
+        if summary["guild"] is None:
+            return " Guild import skipped: BGG did not send a complete roster."
+        return " Guild import: {imported} imported, {removed} removed, {failed} failed.".format(
+            **summary["guild"]
         )
 
     async def _refresh_facts(self) -> None:
@@ -1124,6 +1197,80 @@ class BoardGames(commands.Cog):
             lines.append(line)
         await self._send_paginated_embeds(ctx, lines, title, self.bot.embed_color, **self.HOT_PAGE)
 
+    MISSING_GUILD_MESSAGE = "The BGG guild is not configured: BGG_GUILD_ID is not set."
+    MAX_NAMES_LINE = 1000
+
+    def _name_lines(self, label: str, names: list[str]) -> list[str]:
+        """The names after a label, split into lines short enough for the paged list."""
+        lines = []
+        line = f"**{label}:**"
+        for i, name in enumerate(names, start=1):
+            text = discord.utils.escape_markdown(name) + ("," if i < len(names) else "")
+            if len(line) + 1 + len(text) > self.MAX_NAMES_LINE:
+                lines.append(line)
+                line = text
+            else:
+                line += f" {text}"
+        return [*lines, line]
+
+    @commands.hybrid_command(
+        name="bgguild", help="List the members of our BGG guild and who has linked their account."
+    )
+    async def bg_guild(self, ctx):
+        """
+        Lists the BGG guild's members, live from BGG, by whether their BGG name is linked.
+
+        Args:
+            ctx (commands.Context): The command context.
+        """
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await defer_if_interaction(ctx)
+
+        guild_id = getattr(self.bot.config.services, "bgg_guild_id", None)
+        if not guild_id:
+            await send_for_context(ctx, self.MISSING_GUILD_MESSAGE)
+            return
+        if not await self._ensure_bgg_token(ctx):
+            return
+
+        roster, status = await fetch_guild_roster(
+            self.bot.http_session, self.bot.logger, guild_id, self._bgg_api_token()
+        )
+        if roster is None:
+            await send_for_context(ctx, self._no_answer_text("the guild roster", status))
+            return
+
+        try:
+            linked_names = await linked_bgg_names(self.bot.db_pool)
+        except Exception as e:
+            self.bot.logger.exception(f"Error reading the linked BGG names: {e}")
+            await send_for_context(ctx, self.LIBRARY_ERROR_MESSAGE)
+            return
+
+        linked = [name for name in roster.members if name.lower() in linked_names]
+        unlinked = [name for name in roster.members if name.lower() not in linked_names]
+        lines = []
+        if len(roster.members) < roster.count:
+            lines.append(
+                f"BGG reports {roster.count} members but listed {len(roster.members)}, "
+                "so this list is incomplete."
+            )
+        lines.append(f"{len(roster.members)} members, {len(linked)} linked")
+        if roster.members:
+            lines.append("")
+        if linked:
+            lines += self._name_lines("Linked", linked)
+        if unlinked:
+            lines += self._name_lines("Not linked", unlinked)
+            lines.append("Run bglink with your BGG name to add your games.")
+        await self._send_paginated_embeds(
+            ctx,
+            lines,
+            f"BGG guild: {roster.name[: self.MAX_TITLE_NAME]}",
+            self.bot.embed_color,
+            **self.LIBRARY_PAGE,
+        )
+
     async def _linked_member(self, ctx, member) -> dict | None:
         """The member's stored link, or None after telling the caller why there is none."""
         try:
@@ -1281,16 +1428,58 @@ class BoardGames(commands.Cog):
                 await send_for_context(
                     ctx,
                     "BGG collections updated: {synced}/{users} synced, {marked_private} marked private, "
-                    "{failed} failed.".format(**summary),
+                    "{failed} failed.".format(**summary)
+                    + self._guild_import_text(summary),
                 )
                 self.bot.logger.info("Manual BGG update completed: %s", summary)
                 await self._refresh_facts()
         except bg_utils.BGGAuthError as e:
-            await send_for_context(ctx, f"BGG update aborted, no users were changed: {e}")
+            await send_for_context(ctx, f"BGG update aborted, no linked members were changed: {e}")
             self.bot.logger.error("Manual BGG update aborted: %s", e)
         except Exception as e:
             await send_for_context(ctx, f"Failed to update BGG collections: {str(e)}")
             self.bot.logger.error(f"Manual BGG update failed: {str(e)}")
+
+    @commands.hybrid_command(
+        name="bgexclude",
+        help="Keep a BGG name out of the guild import, or undo that (owner only).",
+        ignore_extra=False,
+    )
+    @commands.is_owner()
+    async def bg_exclude(self, ctx, bgg_username: str, action: Literal["undo"] | None = None):
+        """
+        Excludes a BGG name from the guild import and deletes the games imported for it.
+
+        Args:
+            ctx (commands.Context): The command context.
+            bgg_username (str): The BGG username to exclude.
+            action (Literal["undo"] | None): "undo" lifts the exclusion instead.
+        """
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await defer_if_interaction(ctx)
+
+        bgg_username = bgg_username.strip()
+        try:
+            async with self._library_write_lock:
+                if action == "undo":
+                    if await allow_import(self.bot.db_pool, self.bot.logger, bgg_username):
+                        message = (
+                            f"{bgg_username} can be imported again, starting with the next sync."
+                        )
+                    else:
+                        message = f"{bgg_username} is not excluded."
+                else:
+                    games = await exclude_from_import(
+                        self.bot.db_pool, self.bot.logger, bgg_username
+                    )
+                    message = (
+                        f"Excluded {bgg_username} from the guild import and deleted {games} "
+                        "imported games."
+                    )
+        except Exception as e:
+            self.bot.logger.exception(f"Error updating the import exclusion of {bgg_username}: {e}")
+            message = "Failed to update the guild import exclusions."
+        await send_for_context(ctx, message, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def setup(bot):

@@ -56,12 +56,26 @@ ON CONFLICT (discorduser) DO UPDATE
 SET name = EXCLUDED.name, bgguser = EXCLUDED.bgguser, bggprivate = FALSE
 RETURNING id;
 """
+# Rows the guild import created for this BGG name; games first, because they reference the user.
+TAKE_OVER_IMPORTED_SQL = (
+    """
+DELETE FROM boardgames
+WHERE userid IN (SELECT id FROM users WHERE isimported AND lower(bgguser) = lower(%s));
+""",
+    "DELETE FROM users WHERE isimported AND lower(bgguser) = lower(%s);",
+)
 BGG_NAME_LINKED_ELSEWHERE_SQL = """
 SELECT 1 FROM users
 WHERE lower(bgguser) = lower(%s) AND discorduser <> %s
 LIMIT 1;
 """
+# The first statement keeps the name out of the guild import, which would list the member again.
 UNLINK_BGG_USER_SQL = (
+    """
+INSERT INTO bgg_import_exclusions (bgguser)
+SELECT lower(bgguser) FROM users WHERE discorduser = %s AND bgguser <> ''
+ON CONFLICT DO NOTHING;
+""",
     "DELETE FROM boardgames WHERE userid = (SELECT id FROM users WHERE discorduser = %s);",
     "UPDATE users SET bgguser = NULL, bggprivate = FALSE WHERE discorduser = %s AND bgguser IS NOT NULL RETURNING id;",
 )
@@ -786,10 +800,16 @@ async def bgg_name_linked_to_other(db_pool, logger, discord_id: int, bgguser: st
 
 
 async def link_bgg_user(db_pool, logger, discord_id: int, name: str, bgguser: str) -> int:
-    """Link this BGG name to the member, dropping games stored under another name; returns the user id."""
+    """Link this BGG name to the member; returns the user id.
+
+    Games stored under another name are dropped, and so is an entry the guild import made for this
+    name.
+    """
     try:
         async with db_pool.connection() as conn:
             async with conn.cursor() as cursor:
+                for sql in TAKE_OVER_IMPORTED_SQL:
+                    await cursor.execute(sql, (bgguser,))
                 await cursor.execute(CLEAR_OTHER_BGG_GAMES_SQL, (discord_id, bgguser))
                 await cursor.execute(LINK_BGG_USER_SQL, (name, discord_id, bgguser))
                 row = await cursor.fetchone()
@@ -801,13 +821,15 @@ async def link_bgg_user(db_pool, logger, discord_id: int, name: str, bgguser: st
 
 
 async def unlink_bgg_user(db_pool, logger, discord_id: int) -> bool:
-    """Delete the member's stored games and clear their BGG name in one transaction."""
-    delete_sql, update_sql = UNLINK_BGG_USER_SQL
+    """Delete the member's stored games and clear their BGG name in one transaction.
+
+    The guild import skips the name from then on.
+    """
     try:
         async with db_pool.connection() as conn:
             async with conn.cursor() as cursor:
-                await cursor.execute(delete_sql, (discord_id,))
-                await cursor.execute(update_sql, (discord_id,))
+                for sql in UNLINK_BGG_USER_SQL:
+                    await cursor.execute(sql, (discord_id,))
                 row = await cursor.fetchone()
         logger.info("Unlinked discord user %s from BGG (changed=%s)", discord_id, row is not None)
         return row is not None

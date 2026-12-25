@@ -52,11 +52,15 @@ Copy `bot/.env.example` to `bot/.env` and fill in your values.
 | `BGG_API_TOKEN` | BoardGameGeek XML API2 access token (**required** for all `bg*` commands) |
 | `BGG_AUTH_COOKIE` | BoardGameGeek private collections (preferred) |
 | `BGG_COOKIE` | BoardGameGeek private collections (legacy alias) |
+| `BGG_GUILD_ID` | ID of the BoardGameGeek guild that `bgguild` lists: the number in the address of the guild's page. Empty, `0` or not a number turns the command off |
+| `BGG_GUILD_IMPORT_ENABLED` | `true` makes the daily sync import the owned games of guild members who have not linked an account and are not excluded (default off; needs `BGG_GUILD_ID` and `BGG_API_TOKEN`). Turning it off deletes them, see below |
 | `YOUTUBE_API_KEY` | YouTube API |
 
 Since Fall 2025 BoardGameGeek rejects anonymous XML API2 requests with `401 Unauthorized`. Register an application at https://boardgamegeek.com/applications, create a token, and set it as `BGG_API_TOKEN`; DarkBot sends it as `Authorization: Bearer <token>` on every XML API2 request.
 
-When either `BGG_AUTH_COOKIE` or `BGG_COOKIE` is set, DarkBot sends that session cookie with XML API2 collection requests so private collections can be fetched. The cookie applies to collection requests only; search and game lookups (`thing`) use the token alone. `BGG_AUTH_COOKIE` is preferred for new setups; `BGG_COOKIE` is kept as a backward-compatible alias.
+When either `BGG_AUTH_COOKIE` or `BGG_COOKIE` is set, DarkBot sends that session cookie with XML API2 collection requests so private collections can be fetched. The cookie applies to collection requests only; search and game lookups (`thing`) use the token alone. `BGG_AUTH_COOKIE` is preferred for new setups; `BGG_COOKIE` is kept as a backward-compatible alias. The guild import never sends the cookie.
+
+When `BGG_GUILD_IMPORT_ENABLED` is off, or `BGG_GUILD_ID` is empty, `0` or not a number, the next library sync deletes every imported guild member and their games. A mistyped guild ID therefore deletes them too, and nothing in the log says the ID was not a number. The sync runs daily at 09:00 UTC, or at once with `manualbggupdate`. Without `BGG_API_TOKEN` no sync runs, so nothing is deleted: turn the import off before you remove the token. Linked members are not affected. See [boardgames.md](boardgames.md#imported-guild-members) for what is imported and how to exclude someone.
 
 ### Keyless services
 

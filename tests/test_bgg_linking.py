@@ -12,6 +12,7 @@ from utils.boardgames import (
     API2_BASE_URL,
     CLEAR_OTHER_BGG_GAMES_SQL,
     LINK_BGG_USER_SQL,
+    TAKE_OVER_IMPORTED_SQL,
     UNLINK_BGG_USER_SQL,
     link_bgg_user,
     unlink_bgg_user,
@@ -139,6 +140,25 @@ async def test_link_writes_only_author(bot, mock_http_session, send):
 
 
 @pytest.mark.asyncio
+async def test_link_neither_asks_about_nor_lifts_an_exclusion_and_stores_everything(
+    bot, mock_http_session, send, monkeypatch
+):
+    cog = _cog(bot)
+    bot.db_pool.cursor.fetchone.side_effect = [None, (7,)]
+    body = ITEMS_XML.replace('own="1"', 'own="0" wishlist="1" wishlistpriority="1"')
+    mock_http_session.mocked.get(COLLECTION_URL, status=200, body=body, repeat=True)
+    store = AsyncMock(return_value={"upserted": 1, "failed": 0, "pruned": 0})
+    monkeypatch.setattr(bg, "store_collection", store)
+
+    await cog.bgg_link.callback(cog, _ctx(), "ExcludedFan")
+
+    assert not any("bgg_import_exclusions" in sql for sql, _ in _executed(bot.db_pool))
+    (game,) = store.await_args.args[3]
+    assert game["wishlist"] is True and game["numplays"] == 3
+    assert "Linked ExcludedFan - 1 games synced" in send.await_args.args[1]
+
+
+@pytest.mark.asyncio
 async def test_link_tells_what_is_visible_even_when_the_first_sync_fails(
     bot, mock_http_session, send, monkeypatch
 ):
@@ -235,6 +255,8 @@ async def test_link_bgg_user_passes_params_and_returns_id(mock_db_pool):
     mock_db_pool.cursor.fetchone.return_value = (9,)
     assert await link_bgg_user(mock_db_pool, LOGGER, 5, "Bob", "NewName") == 9
     assert _executed(mock_db_pool) == [
+        (TAKE_OVER_IMPORTED_SQL[0], ("NewName",)),
+        (TAKE_OVER_IMPORTED_SQL[1], ("NewName",)),
         (CLEAR_OTHER_BGG_GAMES_SQL, (5, "NewName")),
         (LINK_BGG_USER_SQL, ("Bob", 5, "NewName")),
     ]
@@ -242,17 +264,48 @@ async def test_link_bgg_user_passes_params_and_returns_id(mock_db_pool):
     assert "lower(bgguser) IS DISTINCT FROM lower(%s)" in CLEAR_OTHER_BGG_GAMES_SQL
 
 
+def test_linking_takes_over_an_imported_entry_whatever_its_letter_case():
+    games, row = TAKE_OVER_IMPORTED_SQL
+    assert "DELETE FROM boardgames" in games and "DELETE FROM users" in row
+    for sql in TAKE_OVER_IMPORTED_SQL:
+        assert "isimported AND lower(bgguser) = lower(%s)" in sql
+
+
 @pytest.mark.asyncio
-async def test_unlink_runs_delete_then_update_on_one_connection(mock_db_pool):
+async def test_failed_link_rolls_the_takeover_back(mock_db_pool):
+    async def execute(sql, params=None):
+        if sql == LINK_BGG_USER_SQL:
+            raise RuntimeError("boom")
+
+    mock_db_pool.cursor.execute.side_effect = execute
+    with pytest.raises(RuntimeError):
+        await link_bgg_user(mock_db_pool, LOGGER, 5, "Bob", "NewName")
+
+    assert _executed(mock_db_pool)[0][0] == TAKE_OVER_IMPORTED_SQL[0]
+    assert mock_db_pool.connection.call_count == 1
+    exc_type = mock_db_pool.connection.return_value.__aexit__.await_args.args[0]
+    assert exc_type is RuntimeError
+
+
+@pytest.mark.asyncio
+async def test_unlink_records_the_name_before_clearing_it_on_one_connection(mock_db_pool):
     mock_db_pool.cursor.fetchone.return_value = (9,)
     assert await unlink_bgg_user(mock_db_pool, LOGGER, 5) is True
     assert _executed(mock_db_pool) == [
         (UNLINK_BGG_USER_SQL[0], (5,)),
         (UNLINK_BGG_USER_SQL[1], (5,)),
+        (UNLINK_BGG_USER_SQL[2], (5,)),
     ]
     assert mock_db_pool.connection.call_count == 1
-    assert "DELETE FROM boardgames" in UNLINK_BGG_USER_SQL[0]
-    assert "bgguser = NULL" in UNLINK_BGG_USER_SQL[1]
+    assert "INSERT INTO bgg_import_exclusions" in UNLINK_BGG_USER_SQL[0]
+    assert "DELETE FROM boardgames" in UNLINK_BGG_USER_SQL[1]
+    assert "bgguser = NULL" in UNLINK_BGG_USER_SQL[2]
+
+
+def test_unlink_records_no_name_for_a_member_without_one():
+    sql = " ".join(UNLINK_BGG_USER_SQL[0].split())
+    assert "SELECT lower(bgguser) FROM users WHERE discorduser = %s AND bgguser <> ''" in sql
+    assert "ON CONFLICT DO NOTHING" in sql
 
 
 @pytest.mark.asyncio
@@ -266,8 +319,9 @@ async def test_unlink_without_link_replies_no_link(bot, send):
 
 
 @pytest.mark.asyncio
-async def test_unlink_failure_propagates_so_the_connection_rolls_back(mock_db_pool):
-    mock_db_pool.cursor.execute.side_effect = [None, RuntimeError("boom")]
+@pytest.mark.parametrize("failing", [0, 1, 2])
+async def test_unlink_failure_propagates_so_the_connection_rolls_back(mock_db_pool, failing):
+    mock_db_pool.cursor.execute.side_effect = [*[None] * failing, RuntimeError("boom")]
     with pytest.raises(RuntimeError):
         await unlink_bgg_user(mock_db_pool, LOGGER, 5)
     exc_type = mock_db_pool.connection.return_value.__aexit__.await_args.args[0]

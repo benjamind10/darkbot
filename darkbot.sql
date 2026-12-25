@@ -9,11 +9,17 @@ create table users
     bgguser      varchar,
     bggprivate   boolean    default false,
     isenabled    boolean   default true,
-    datemodified timestamp default CURRENT_TIMESTAMP
+    datemodified timestamp default CURRENT_TIMESTAMP,
+    isimported   boolean   not null default false
 );
 
 alter table users
     owner to postgres;
+
+-- isimported marks a member of the BGG guild who has not linked an account: no Discord id, and
+-- the guild import may delete the row. At most one such row per BGG name, whatever its case.
+create unique index unique_imported_bgguser
+    on users (lower(bgguser)) where isimported;
 
 create table boardgames
 (
@@ -71,6 +77,17 @@ create table bgg_games
 );
 
 alter table bgg_games
+    owner to postgres;
+
+-- BGG names the guild import skips, in lower case: added by bgexclude, bgunlink and the
+-- removal of an imported member hidden with disableuser.
+create table bgg_import_exclusions
+(
+    bgguser    varchar   primary key,
+    excludedat timestamp not null default CURRENT_TIMESTAMP
+);
+
+alter table bgg_import_exclusions
     owner to postgres;
 
 create view boardgames_stats (boardgamename, username, avgrating, minplayers, maxplayers, minplaytime, numplays) as
@@ -153,7 +170,7 @@ as
 $$
 BEGIN
     RETURN QUERY
-    SELECT users.id, users.bgguser FROM users WHERE users.bgguser IS NOT NULL AND coalesce(users.bggprivate, FALSE) = FALSE AND coalesce(users.isenabled, TRUE) = TRUE;
+    SELECT users.id, users.bgguser FROM users WHERE users.bgguser IS NOT NULL AND coalesce(users.bggprivate, FALSE) = FALSE AND coalesce(users.isenabled, TRUE) = TRUE AND NOT users.isimported;
 END;
 $$;
 
@@ -274,7 +291,7 @@ as
 $$
     SELECT id, name, discorduser, bgguser, isenabled
     FROM Users
-    WHERE isenabled = TRUE;
+    WHERE isenabled = TRUE AND NOT isimported;
 $$;
 
 alter function get_enabled_users() owner to postgres;
