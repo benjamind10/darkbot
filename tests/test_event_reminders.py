@@ -136,6 +136,31 @@ def test_result_text(vote, interested, others, expected):
     assert result_text(vote, interested, others) == expected
 
 
+@pytest.mark.parametrize(
+    ("interested", "others", "owned_by"),
+    [
+        (["Ana"], ["Dee"], "Ana"),
+        ([], [], "bob\\_bgg (no linked Discord account)"),
+        ([], ["Dee"], "Dee (not marked Interested); bob\\_bgg (no linked Discord account)"),
+    ],
+)
+def test_owner_without_a_discord_account_is_not_called_uninterested(interested, others, owned_by):
+    result = result_text(_vote(3), interested, others, ["bob_bgg"])
+    assert result == f"Winner: **Catan** (3 votes)\nOwned by: {owned_by}"
+
+
+def test_two_long_owner_lists_fit_the_embed():
+    owners = [f"Member_{i:03}" for i in range(500)]
+    event = SimpleNamespace(name="Game Night", url="https://discord.com/events/1/2")
+    event.start_time = START
+
+    result = result_text(_vote(3, name="_" * 1000), [], owners, owners)
+
+    assert len(reminder_embed(event, result).description or "") <= 4096
+    assert "(not marked Interested); Member" in result
+    assert result.endswith(" more (no linked Discord account)")
+
+
 @pytest.mark.parametrize("name", ["Catan", "_" * 1000], ids=["short", "long"])
 @pytest.mark.parametrize("interested", [True, False])
 def test_long_owner_list_is_cut_between_names_to_fit_the_embed(name, interested):
@@ -285,7 +310,8 @@ class _Records:
         owners = [(name, uid) for game, name, uid in self.owners if game == bggid]
         return (
             [name for name, uid in owners if uid in user_ids],
-            [name for name, uid in owners if uid not in user_ids],
+            [name for name, uid in owners if uid is not None and uid not in user_ids],
+            [name for name, uid in owners if uid is None],
         )
 
     def claimed_events(self):
@@ -743,18 +769,19 @@ async def test_refused_day_reminder_starts_a_new_vote_next_time(run_loop, librar
 
 
 @pytest.mark.asyncio
-async def test_vote_that_cannot_be_read_before_the_post_is_tried_again(
+async def test_database_failing_right_after_the_claim_does_not_lose_the_day_reminder(
     run_loop, library, channel, monkeypatch
 ):
     guild = _guild(channel, _Event(users=[_user(1)]))
-    with monkeypatch.context() as patch:
-        patch.setattr("bot.cogs.Events.load_vote", AsyncMock(side_effect=RuntimeError("db down")))
-        await run_loop(guild)
-    assert channel.calls == 0
-    assert library.rows == {}
+    for query in ("load_vote", "release_reminder", "save_message"):
+        monkeypatch.setattr(
+            f"bot.cogs.Events.{query}", AsyncMock(side_effect=RuntimeError("db down"))
+        )
 
     await run_loop(guild)
-    assert len(channel.posts) == 1
+
+    (post,) = channel.posts
+    assert [button.item.label for button in post["view"].children] == ["Game 0 (0)", "Game 1 (0)"]
 
 
 @pytest.mark.asyncio
@@ -989,6 +1016,94 @@ async def test_vote_without_a_saved_message_closes_and_logs_the_skipped_edit(
     assert "message of vote 1 is unknown" in caplog.text
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cls", "status"), [(discord.Forbidden, 403), (discord.DiscordServerError, 500)]
+)
+async def test_vote_of_an_unreadable_event_closes_by_its_stored_start(
+    run_loop, library, voting, at, cls, status
+):
+    voting.guild.fetch_scheduled_events.return_value = []
+    voting.guild.fetch_scheduled_event.side_effect = _http_error(cls, status)
+    start = voting.event.start_time
+
+    at(start - _hours(1) - SECOND)
+    await run_loop(voting.guild)
+    assert voting.vote["closed"] is False
+
+    at(start - _hours(1))
+    await run_loop(voting.guild)
+    await run_loop(voting.guild)
+    assert voting.vote["closed"] is True
+    assert voting.edits == BUTTONS_DISABLED
+    assert list(library.live) == [1]
+
+    at(start + _hours(24))
+    await run_loop(voting.guild)
+    assert library.live == {}
+
+
+@pytest.mark.asyncio
+async def test_vote_closes_by_its_stored_start_when_the_event_list_is_unreadable(
+    run_loop, library, voting, at
+):
+    voting.guild.fetch_scheduled_events.side_effect = _http_error(discord.DiscordServerError, 503)
+    start = voting.event.start_time
+
+    at(start - _hours(1) - SECOND)
+    await run_loop(voting.guild)
+    assert voting.vote["closed"] is False
+
+    at(start - _hours(1))
+    await run_loop(voting.guild)
+    assert voting.vote["closed"] is True
+    assert voting.edits == BUTTONS_DISABLED
+    assert list(library.live) == [1]
+
+    at(start + _hours(24))
+    await run_loop(voting.guild)
+    assert library.live == {}
+
+
+@pytest.mark.asyncio
+async def test_vote_that_cannot_be_closed_does_not_hold_back_the_next(
+    run_loop, library, channel, message_edits, at, monkeypatch, caplog
+):
+    first, second = _Event(1, users=[_user(1)]), _Event(2, users=[_user(1)])
+    guild = _guild(channel, first, second)
+    await run_loop(guild)
+    guild.fetch_scheduled_events.side_effect = _http_error(discord.DiscordServerError, 503)
+
+    async def _close(db_pool, vote_id):
+        if vote_id == 1:
+            raise RuntimeError("db down")
+        return await library.close_vote(db_pool, vote_id)
+
+    monkeypatch.setattr("bot.cogs.Events.close_vote", _close)
+    at(second.start_time - _hours(1))
+    await run_loop(guild)
+
+    assert [library.votes[i]["closed"] for i in (1, 2)] == [False, True]
+    assert "db down" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_vote_closed_while_its_event_was_unreadable_reopens_after_a_move(
+    run_loop, voting, at
+):
+    start = voting.event.start_time
+    voting.guild.fetch_scheduled_events.return_value = []
+    voting.guild.fetch_scheduled_event.side_effect = _http_error(discord.Forbidden, 403)
+    at(start - _hours(1))
+    await run_loop(voting.guild)
+    assert voting.vote["closed"] is True
+
+    voting.event.start_time = start + _hours(3)
+    voting.guild.fetch_scheduled_events.return_value = [voting.event]
+    await run_loop(voting.guild)
+    assert voting.vote["closed"] is False
+
+
 # Announcing the winner
 
 
@@ -1032,12 +1147,48 @@ async def test_owner_who_dropped_out_is_named_as_not_interested(
 
 
 @pytest.mark.asyncio
+async def test_imported_owner_is_not_called_uninterested(run_loop, library, channel, voting, at):
+    library.owners = [(100, "bob_bgg", None)]
+    _count(voting.vote, 1, 0)
+    at(voting.event.start_time - _hours(1))
+
+    await run_loop(voting.guild)
+
+    assert _result(channel.posts[1]) == (
+        "Winner: **Game 0** (1 vote)\nOwned by: bob\\_bgg (no linked Discord account)"
+    )
+
+
+@pytest.mark.asyncio
 async def test_hour_reminder_says_when_nobody_voted(run_loop, channel, voting, at):
     at(voting.event.start_time - _hours(1))
 
     await run_loop(voting.guild)
 
     assert _result(channel.posts[1]) == "No votes were cast, so there is no winner."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("votes", "expected"),
+    [
+        ((0, 0), "No game vote was held."),
+        ((0, 2), "Winner: **Game 1** (2 votes)\nNobody in the library owns it any more."),
+    ],
+)
+async def test_result_when_the_day_reminder_may_not_have_been_posted(
+    run_loop, library, channel, message_edits, at, votes, expected
+):
+    event = _Event(users=[_user(1)])
+    guild = _guild(channel, event)
+    channel.errors = {1: TimeoutError("no answer")}
+    await run_loop(guild)
+    _count(library.votes[1], *votes)
+
+    at(event.start_time - _hours(1))
+    await run_loop(guild)
+
+    assert _result(channel.posts[-1]) == expected
 
 
 @pytest.mark.asyncio
@@ -1056,14 +1207,15 @@ async def test_hour_reminder_says_when_no_vote_was_held(run_loop, channel, at, d
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("query", ["game_owners", "linked_members", "last_post", "load_vote"])
-async def test_unreadable_result_releases_the_claim_and_the_winner_stays(
+async def test_unreadable_result_claims_nothing_and_the_winner_stays(
     run_loop, library, channel, voting, at, monkeypatch, caplog, query
 ):
     library.owners = [(100, "Ana", 1)]
     _count(voting.vote, 2, 1)
     at(voting.event.start_time - _hours(1))
     with monkeypatch.context() as patch:
-        patch.setattr(f"bot.cogs.Events.{query}", AsyncMock(side_effect=RuntimeError("db down")))
+        for name in (query, "release_reminder"):
+            patch.setattr(f"bot.cogs.Events.{name}", AsyncMock(side_effect=RuntimeError("db down")))
         await run_loop(voting.guild)
     assert len(channel.posts) == 1
     assert list(library.rows) == [1]

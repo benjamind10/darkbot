@@ -317,14 +317,15 @@ WHERE bg.bggid = ANY(%s::integer[])
 ORDER BY bg.bggid, u.name;
 """
 
-# Parameters: (users.id values as a list, BGG id). Rows: (owner, whether they are in the list).
+# Parameters: (users.id values as a list, BGG id).
+# Rows: (owner, whether they are in the list, whether a Discord account is known).
 GAME_OWNERS_SQL = """
-SELECT u.name, u.id = ANY(%s::integer[])
+SELECT coalesce(u.name, u.bgguser), u.id = ANY(%s::integer[]), u.discorduser IS NOT NULL
 FROM boardgames bg
 JOIN users u ON u.id = bg.userid
 WHERE bg.bggid = %s
   AND bg.own = TRUE AND u.bgguser IS NOT NULL AND u.isenabled = TRUE
-ORDER BY u.name;
+ORDER BY 1;
 """
 
 # A NULL play count is unknown, so the game is in neither list. Played games count even when the
@@ -568,10 +569,17 @@ async def owners_by_game(db_pool, bggids: list[int]) -> dict[int, list[str]]:
     return owners
 
 
-async def game_owners(db_pool, bggid: int, user_ids: list[int]) -> tuple[list[str], list[str]]:
-    """Linked, enabled owners of a game: those among the given users.id values, then the others."""
-    rows = await _fetch(db_pool, GAME_OWNERS_SQL, (list(user_ids), bggid))
-    return [name for name, given in rows if given], [name for name, given in rows if not given]
+async def game_owners(
+    db_pool, bggid: int, user_ids: list[int]
+) -> tuple[list[str], list[str], list[str]]:
+    """Enabled owners of a game: those among the given users.id values, the others with a Discord
+    account, and those without one, such as imported BGG guild members."""
+    given, others, no_account = [], [], []
+    for name, is_given, has_account in await _fetch(
+        db_pool, GAME_OWNERS_SQL, (list(user_ids), bggid)
+    ):
+        (given if is_given else others if has_account else no_account).append(name)
+    return given, others, no_account
 
 
 async def member_play_stats(db_pool, user_id: int, limit: int = 10) -> dict:

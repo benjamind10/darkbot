@@ -46,6 +46,7 @@ from utils.event_vote import (
     close_vote,
     edit_reminder_message,
     load_vote,
+    new_vote,
     refresh_vote_message,
     vote_view,
     winner,
@@ -124,7 +125,11 @@ class Events(commands.Cog):
 
     async def _run_guild(self, guild, channel_id: int | None, posts: list[LivePost]) -> None:
         now = discord.utils.utcnow()
-        listed = await guild.fetch_scheduled_events(with_counts=False)
+        try:
+            listed = await guild.fetch_scheduled_events(with_counts=False)
+        except Exception:
+            await self._close_unreadable_posts(posts, now)
+            raise
         unchecked = await self._check_posts(guild, posts, {e.id: e for e in listed}, now)
         if channel_id is None:
             return
@@ -177,6 +182,9 @@ class Events(commands.Cog):
             except discord.NotFound:
                 await self._end_posts(post.event_id)
                 return
+            except Exception:
+                await self._close_unreadable(post, now)
+                raise
 
         moved = event.start_time != post.current_start
         if event.status != discord.EventStatus.scheduled or (
@@ -193,6 +201,29 @@ class Events(commands.Cog):
         if post.needs_edit:
             await self._edit_post(post, event)
         elif closed:
+            await refresh_vote_message(self.bot, post.id)
+
+    async def _close_unreadable_posts(self, posts: list[LivePost], now: datetime) -> None:
+        """Close the votes that are over when Discord does not show the server's events."""
+        for post in posts:
+            try:
+                await self._close_unreadable(post, now)
+            except Exception as e:
+                self.logger.exception(
+                    f"Events | Could not close the vote of event {post.event_id}: {e}"
+                )
+
+    async def _close_unreadable(self, post: LivePost, now: datetime) -> None:
+        """Close a vote by its stored start when Discord does not show the event.
+
+        The post stays live for a day after that start, in case the event was only moved.
+        """
+        start = post.current_start
+        if start is None or now < start - HOUR_BEFORE:
+            return
+        if now >= start + DAY_BEFORE:
+            await self._end_posts(post.event_id)
+        elif await close_vote(self.bot.db_pool, post.id):
             await refresh_vote_message(self.bot, post.id)
 
     async def _revive_post(self, event, now: datetime) -> None:
@@ -253,20 +284,15 @@ class Events(commands.Cog):
         games = []
         if kind == "day":
             _, games = await fitting_games(self.bot.db_pool, members, limit=VOTE_GAMES)
+        result = await self._vote_result(event, members) if kind == "hour" else None
+        embed = reminder_embed(event, result)
 
+        # Nothing between the claim and the post may fail: a claim that stays is never retried.
         reminder_id = await claim_reminder(self.bot.db_pool, event, kind, channel_id, games)
         if reminder_id is None:
             return
 
-        try:
-            vote = await load_vote(self.bot.db_pool, reminder_id) if games else None
-            view = vote_view(vote) if vote is not None else None
-            result = await self._vote_result(event, members) if kind == "hour" else None
-            embed = reminder_embed(event, result)
-        except Exception:
-            await release_reminder(self.bot.db_pool, reminder_id)
-            raise
-
+        view = vote_view(new_vote(reminder_id, channel_id, games)) if games else None
         sent_at = monotonic()
         try:
             message = await channel.send(
@@ -287,7 +313,7 @@ class Events(commands.Cog):
                 f"Events | Could not save the reminder message of event {event.id}: {e}"
             )
         else:
-            if vote is not None:
+            if games:
                 await self._redraw_if_closed(reminder_id)
 
         for text, batch in batches[1:]:
@@ -308,7 +334,8 @@ class Events(commands.Cog):
         vote = await load_vote(db_pool, post.id)
         game = winner(vote) if vote is not None else None
         if game is None:
-            return result_text(vote)
+            # Without a message id the vote may never have been shown.
+            return result_text(vote if post.message_id is not None else None)
         linked = await linked_members(db_pool, [member.id for member in members])
         owners = await game_owners(db_pool, game["bggid"], [row["id"] for row in linked.values()])
         return result_text(vote, *owners)

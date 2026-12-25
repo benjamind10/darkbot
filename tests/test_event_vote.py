@@ -215,6 +215,26 @@ async def test_failed_edit_is_logged_and_the_counted_vote_is_confirmed(
     assert "Discord said no" in caplog.text
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("closed", "reply"),
+    [(False, "Your vote is saved. You can change it until the vote closes."), (True, CLOSED)],
+)
+async def test_vote_that_cannot_be_read_after_the_ballot(
+    press, store, message, monkeypatch, caplog, closed, reply
+):
+    store.closed = closed
+    monkeypatch.setattr(
+        "utils.event_vote.load_vote", AsyncMock(side_effect=RuntimeError("db down"))
+    )
+
+    click = await press()
+
+    assert store.ballots == ({} if closed else {ANN: CATAN})
+    assert click.replies == [reply]
+    assert "db down" in caplog.text
+
+
 # Clicks and closing at the same time
 
 

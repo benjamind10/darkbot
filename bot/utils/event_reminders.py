@@ -257,9 +257,15 @@ def _name_list(names: Sequence[str], limit: int) -> str:
 
 
 def result_text(
-    vote: Vote | None, interested: Sequence[str] = (), others: Sequence[str] = ()
+    vote: Vote | None,
+    interested: Sequence[str] = (),
+    others: Sequence[str] = (),
+    no_account: Sequence[str] = (),
 ) -> str:
-    """How the vote ended, and who owns the winner: interested members, or else the others."""
+    """How the vote ended, and who owns the winner: interested members, or else everyone else.
+
+    Whether an owner without a Discord account is interested is unknown, and said to be so.
+    """
     if vote is None:
         return "No game vote was held."
     game = winner(vote)
@@ -268,12 +274,20 @@ def result_text(
 
     votes = f"{game['votes']} vote{'' if game['votes'] == 1 else 's'}"
     text = f"Winner: **{escape_markdown(game['name'])}** ({votes})\n"
-    if not interested and not others:
+    groups = [(interested, "")]
+    if not interested:
+        groups = [
+            (others, " (not marked Interested)"),
+            (no_account, " (no linked Discord account)"),
+        ]
+    groups = [(names, note) for names, note in groups if names]
+    if not groups:
         return f"{text}Nobody in the library owns it any more."
     label = "Owned by: "
-    note = "" if interested else " (not marked Interested)"
-    room = MAX_RESULT - len(text) - len(label) - len(note)
-    return f"{text}{label}{_name_list(interested or others, room)}{note}"
+    separator = "; "
+    notes = sum(len(note) + len(separator) for _, note in groups)
+    room = (MAX_RESULT - len(text) - len(label) - notes) // len(groups)
+    return text + label + separator.join(_name_list(names, room) + note for names, note in groups)
 
 
 def reminder_embed(event, result: str | None = None) -> discord.Embed:

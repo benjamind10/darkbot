@@ -1,7 +1,7 @@
 """The game vote on a 24-hour event reminder: its buttons, ballots, counts and closing."""
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from weakref import WeakValueDictionary
 
@@ -11,6 +11,7 @@ VOTE_GAMES = 5
 MAX_BUTTON_LABEL = 80
 
 VOTE_CLOSED = "This vote is closed."
+VOTE_SAVED = "Your vote is saved. You can change it until the vote closes."
 VOTE_NOT_SAVED = "I could not save your vote. Try again in a moment."
 
 # Parameters: (vote id). Rows: (channel id, message id, closed, BGG id, name, votes).
@@ -58,6 +59,12 @@ class Vote:
     message_id: int | None
     closed: bool
     games: list[dict]
+
+
+def new_vote(vote_id: int, channel_id: int, games: Sequence[dict]) -> Vote:
+    """An open vote without ballots, on games in the order they are offered."""
+    offered = [{"bggid": game["bggid"], "name": game["name"], "votes": 0} for game in games]
+    return Vote(vote_id, channel_id, None, False, offered)
 
 
 async def load_vote(db_pool, vote_id: int) -> Vote | None:
@@ -127,14 +134,20 @@ class EventVoteButton(
         await interaction.response.defer()
         try:
             counted = await cast_ballot(bot.db_pool, self.vote_id, interaction.user.id, self.bggid)
+        except Exception as e:
+            bot.logger.exception(f"Events | Could not save a ballot in vote {self.vote_id}: {e}")
+            await interaction.followup.send(VOTE_NOT_SAVED, ephemeral=True)
+            return
+
+        try:
             vote = await _redraw(
                 bot,
                 self.vote_id,
                 lambda vote: interaction.edit_original_response(view=vote_view(vote)),
             )
         except Exception as e:
-            bot.logger.exception(f"Events | Could not save a ballot in vote {self.vote_id}: {e}")
-            await interaction.followup.send(VOTE_NOT_SAVED, ephemeral=True)
+            bot.logger.exception(f"Events | Could not read vote {self.vote_id}: {e}")
+            await interaction.followup.send(VOTE_SAVED if counted else VOTE_CLOSED, ephemeral=True)
             return
 
         reply = VOTE_CLOSED

@@ -105,15 +105,26 @@ def test_owners_sql_only_counts_owned_games_of_linked_enabled_members():
 
 @pytest.mark.asyncio
 async def test_game_owners_tells_the_given_users_from_the_others(mock_db_pool):
-    mock_db_pool.cursor.fetchall.return_value = [("Ana", True), ("Ben", False), ("Cy", True)]
+    mock_db_pool.cursor.fetchall.return_value = [
+        ("Ana", True, True),
+        ("Ben", False, True),
+        ("Cy", True, True),
+        ("dee_bgg", False, False),
+    ]
 
-    assert await game_owners(mock_db_pool, 13, [1, 3]) == (["Ana", "Cy"], ["Ben"])
+    owners = await game_owners(mock_db_pool, 13, [1, 3])
+
+    assert owners == (["Ana", "Cy"], ["Ben"], ["dee_bgg"])
     assert _executed(mock_db_pool) == [(GAME_OWNERS_SQL, ([1, 3], 13))]
 
 
 def test_game_owners_sql_only_counts_owned_games_of_linked_enabled_members():
     sql = " ".join(GAME_OWNERS_SQL.split())
     assert "bg.own = TRUE AND u.bgguser IS NOT NULL AND u.isenabled = TRUE" in sql
+
+
+def test_game_owners_sql_names_an_owner_without_a_name_by_their_bgg_name():
+    assert "SELECT coalesce(u.name, u.bgguser)," in GAME_OWNERS_SQL
 
 
 @pytest.mark.asyncio
