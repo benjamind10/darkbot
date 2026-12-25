@@ -69,7 +69,13 @@ SELECT 1 FROM users
 WHERE lower(bgguser) = lower(%s) AND discorduser <> %s
 LIMIT 1;
 """
+# The first statement keeps the name out of the guild import, which would list the member again.
 UNLINK_BGG_USER_SQL = (
+    """
+INSERT INTO bgg_import_exclusions (bgguser)
+SELECT lower(bgguser) FROM users WHERE discorduser = %s AND bgguser <> ''
+ON CONFLICT DO NOTHING;
+""",
     "DELETE FROM boardgames WHERE userid = (SELECT id FROM users WHERE discorduser = %s);",
     "UPDATE users SET bgguser = NULL, bggprivate = FALSE WHERE discorduser = %s AND bgguser IS NOT NULL RETURNING id;",
 )
@@ -815,13 +821,15 @@ async def link_bgg_user(db_pool, logger, discord_id: int, name: str, bgguser: st
 
 
 async def unlink_bgg_user(db_pool, logger, discord_id: int) -> bool:
-    """Delete the member's stored games and clear their BGG name in one transaction."""
-    delete_sql, update_sql = UNLINK_BGG_USER_SQL
+    """Delete the member's stored games and clear their BGG name in one transaction.
+
+    The guild import skips the name from then on.
+    """
     try:
         async with db_pool.connection() as conn:
             async with conn.cursor() as cursor:
-                await cursor.execute(delete_sql, (discord_id,))
-                await cursor.execute(update_sql, (discord_id,))
+                for sql in UNLINK_BGG_USER_SQL:
+                    await cursor.execute(sql, (discord_id,))
                 row = await cursor.fetchone()
         logger.info("Unlinked discord user %s from BGG (changed=%s)", discord_id, row is not None)
         return row is not None

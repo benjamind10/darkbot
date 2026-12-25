@@ -79,6 +79,16 @@ create table bgg_games
 alter table bgg_games
     owner to postgres;
 
+-- BGG names the guild import skips, in lower case: added by bgexclude and bgunlink.
+create table bgg_import_exclusions
+(
+    bgguser    varchar   primary key,
+    excludedat timestamp not null default CURRENT_TIMESTAMP
+);
+
+alter table bgg_import_exclusions
+    owner to postgres;
+
 create view boardgames_stats (boardgamename, username, avgrating, minplayers, maxplayers, minplaytime, numplays) as
 SELECT DISTINCT ON (bg.name) bg.name AS boardgamename,
                              u.name  AS username,

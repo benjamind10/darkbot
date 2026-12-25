@@ -7,13 +7,15 @@ Handles board game related commands, including integration with BoardGameGeek (B
 
 import asyncio
 import datetime
-from typing import Any
+from typing import Any, Literal
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from utils import boardgames as bg_utils
 from utils.bgg_guild import (
+    allow_import,
+    exclude_from_import,
     fetch_guild_roster,
     import_guild_members,
     linked_bgg_names,
@@ -1422,6 +1424,47 @@ class BoardGames(commands.Cog):
         except Exception as e:
             await send_for_context(ctx, f"Failed to update BGG collections: {str(e)}")
             self.bot.logger.error(f"Manual BGG update failed: {str(e)}")
+
+    @commands.hybrid_command(
+        name="bgexclude",
+        help="Keep a BGG name out of the guild import, or undo that (owner only).",
+        ignore_extra=False,
+    )
+    @commands.is_owner()
+    async def bg_exclude(self, ctx, bgg_username: str, action: Literal["undo"] | None = None):
+        """
+        Excludes a BGG name from the guild import and deletes the games imported for it.
+
+        Args:
+            ctx (commands.Context): The command context.
+            bgg_username (str): The BGG username to exclude.
+            action (Literal["undo"] | None): "undo" lifts the exclusion instead.
+        """
+        if ctx.interaction and not ctx.interaction.response.is_done():
+            await defer_if_interaction(ctx)
+
+        bgg_username = bgg_username.strip()
+        try:
+            async with self._library_write_lock:
+                if action == "undo":
+                    if await allow_import(self.bot.db_pool, self.bot.logger, bgg_username):
+                        message = (
+                            f"{bgg_username} can be imported again, starting with the next sync."
+                        )
+                    else:
+                        message = f"{bgg_username} is not excluded."
+                else:
+                    games = await exclude_from_import(
+                        self.bot.db_pool, self.bot.logger, bgg_username
+                    )
+                    message = (
+                        f"Excluded {bgg_username} from the guild import and deleted {games} "
+                        "imported games."
+                    )
+        except Exception as e:
+            self.bot.logger.exception(f"Error updating the import exclusion of {bgg_username}: {e}")
+            message = "Failed to update the guild import exclusions."
+        await send_for_context(ctx, message, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def setup(bot):

@@ -24,14 +24,16 @@ from utils.boardgames import (
 # Disabled members and those with a private collection count as linked.
 LINKED_BGG_NAMES_SQL = "SELECT bgguser FROM users WHERE bgguser IS NOT NULL AND NOT isimported;"
 
-# Parameters: name, BGG name, BGG name. No row comes back when a member linked this name. It leaves
-# isenabled alone, so an imported member hidden with disableuser stays hidden.
+# Parameters: name, then the BGG name three times. No row comes back when a member linked this name
+# or it is excluded. It leaves isenabled alone, so an imported member hidden with disableuser stays
+# hidden.
 IMPORT_MEMBER_SQL = """
 INSERT INTO users (name, bgguser, isimported)
 SELECT %s::varchar, %s::varchar, TRUE
 WHERE NOT EXISTS (
     SELECT 1 FROM users WHERE NOT isimported AND lower(bgguser) = lower(%s)
 )
+AND NOT EXISTS (SELECT 1 FROM bgg_import_exclusions WHERE bgguser = lower(%s))
 ON CONFLICT (lower(bgguser)) WHERE isimported DO UPDATE
 SET name = EXCLUDED.name, bgguser = EXCLUDED.bgguser
 RETURNING id;
@@ -46,6 +48,12 @@ WHERE userid IN (
 """,
     "DELETE FROM users WHERE isimported AND NOT (lower(bgguser) = ANY (%s::text[]));",
 )
+
+EXCLUDE_BGG_NAME_SQL = """
+INSERT INTO bgg_import_exclusions (bgguser) VALUES (lower(%s)) ON CONFLICT DO NOTHING;
+"""
+ALLOW_BGG_NAME_SQL = "DELETE FROM bgg_import_exclusions WHERE bgguser = lower(%s);"
+EXCLUDED_BGG_NAMES_SQL = "SELECT bgguser FROM bgg_import_exclusions;"
 
 
 @dataclass(frozen=True)
@@ -148,6 +156,14 @@ async def linked_bgg_names(db_pool) -> set[str]:
             return {name.lower() for (name,) in await cursor.fetchall()}
 
 
+async def excluded_bgg_names(db_pool) -> set[str]:
+    """The BGG names kept out of the import, in lower case."""
+    async with db_pool.connection() as conn:
+        async with conn.cursor() as cursor:
+            await cursor.execute(EXCLUDED_BGG_NAMES_SQL)
+            return {name for (name,) in await cursor.fetchall()}
+
+
 def owned_only(games: list[dict]) -> list[dict]:
     """Copies of the owned games without the member's other flags, rating and play count.
 
@@ -186,14 +202,47 @@ async def remove_imported_member(db_pool, logger, bgguser: str) -> int:
     return games
 
 
-async def _import_member(db_pool, logger, bgguser: str) -> int | None:
-    """Create or update a member's imported row; returns its id, or None when they are linked."""
+async def exclude_from_import(db_pool, logger, bgguser: str) -> int:
+    """Keep a BGG name out of the import and delete its imported entry, in one transaction.
+
+    Returns the number of imported games deleted. A linked member's games stay. The caller holds
+    the write lock that it shares with the import.
+    """
+    delete_games, delete_user = TAKE_OVER_IMPORTED_SQL
     async with db_pool.connection() as conn:
         async with conn.cursor() as cursor:
-            await cursor.execute(IMPORT_MEMBER_SQL, (bgguser, bgguser, bgguser))
+            await cursor.execute(EXCLUDE_BGG_NAME_SQL, (bgguser,))
+            await cursor.execute(delete_games, (bgguser,))
+            games = cursor.rowcount
+            await cursor.execute(delete_user, (bgguser,))
+    logger.info("Excluded %s from the guild import and deleted %s games", bgguser, games)
+    return games
+
+
+async def allow_import(db_pool, logger, bgguser: str) -> bool:
+    """Lift a BGG name's exclusion; False when it was not excluded.
+
+    The caller holds the write lock that it shares with the import.
+    """
+    async with db_pool.connection() as conn:
+        async with conn.cursor() as cursor:
+            await cursor.execute(ALLOW_BGG_NAME_SQL, (bgguser,))
+            allowed = cursor.rowcount > 0
+    if allowed:
+        logger.info("%s can be imported from the guild again", bgguser)
+    return allowed
+
+
+async def _import_member(db_pool, logger, bgguser: str) -> int | None:
+    """Create or update a member's imported row; returns its id, or None if linked or excluded."""
+    async with db_pool.connection() as conn:
+        async with conn.cursor() as cursor:
+            await cursor.execute(IMPORT_MEMBER_SQL, (bgguser,) * 4)
             row = await cursor.fetchone()
     if row is None:
-        logger.info("BGG user %s was linked during the guild import - skipping", bgguser)
+        logger.info(
+            "BGG user %s was linked or excluded during the guild import - skipping", bgguser
+        )
         return None
     return int(row[0])
 
@@ -208,14 +257,15 @@ async def import_guild_members(
     bgg_answered: bool,
     request_delay: float = SYNC_REQUEST_DELAY,
 ) -> dict[str, int] | None:
-    """Store the owned games of guild members who are not linked; None without a full roster.
+    """Store the owned games of guild members who are neither linked nor excluded.
 
-    Imported members who left the guild or are linked by now are removed first. A member whose
-    collection BGG refuses is removed too, but only when BGG answered another collection request,
-    here or earlier in the same sync (``bgg_answered``): otherwise the token may be the problem.
+    Returns None without a full roster. Imported members who left the guild, or are linked or
+    excluded by now, are removed first. A member whose collection BGG refuses is removed too, but
+    only when BGG answered another collection request, here or earlier in the same sync
+    (``bgg_answered``): otherwise the token may be the problem.
 
     No request sends the session cookie, so only public collections are read. Every write takes
-    ``write_lock``, which callers share with the link and unlink commands.
+    ``write_lock``, which callers share with the link, unlink and exclude commands.
     """
     await asyncio.sleep(request_delay)
     roster, _ = await fetch_guild_roster(session, logger, guild_id, api_token, request_delay)
@@ -231,8 +281,8 @@ async def import_guild_members(
         return None
 
     async with write_lock:
-        linked = await linked_bgg_names(db_pool)
-        wanted = [name for name in roster.members if name.lower() not in linked]
+        skipped = await linked_bgg_names(db_pool) | await excluded_bgg_names(db_pool)
+        wanted = [name for name in roster.members if name.lower() not in skipped]
         removed = await remove_imported_except(db_pool, logger, wanted)
     result = {"members": len(roster.members), "imported": 0, "removed": removed, "failed": 0}
     refused: list[str] = []

@@ -11,10 +11,16 @@ import pytest_asyncio
 from aioresponses import CallbackResult
 from discord.ext import commands
 from utils.bgg_guild import (
+    ALLOW_BGG_NAME_SQL,
+    EXCLUDE_BGG_NAME_SQL,
+    EXCLUDED_BGG_NAMES_SQL,
     IMPORT_MEMBER_SQL,
     LINKED_BGG_NAMES_SQL,
     REMOVE_IMPORTED_EXCEPT_SQL,
     GuildRoster,
+    allow_import,
+    exclude_from_import,
+    excluded_bgg_names,
     fetch_guild_roster,
     import_guild_members,
     linked_bgg_names,
@@ -29,6 +35,7 @@ from utils.boardgames import (
     QUEUED_ATTEMPTS,
     SYNC_REQUEST_DELAY,
     TAKE_OVER_IMPORTED_SQL,
+    UNLINK_BGG_USER_SQL,
 )
 
 LOGGER = logging.getLogger("tests.bgg_guild")
@@ -293,11 +300,11 @@ async def real_bot(bot, sleep):
 
 @pytest.fixture
 def run(real_bot):
-    """Run bgguild as a prefix command; errors it lets out fail the test."""
+    """Run a prefix command, bgguild by default; errors it lets out fail the test."""
 
-    async def _run():
+    async def _run(content="!bgguild"):
         message = MagicMock(spec=discord.Message)
-        message.content = "!bgguild"
+        message.content = content
         message.author.id = 4
         ctx = await real_bot.get_context(message)
         assert ctx.command is not None
@@ -571,21 +578,39 @@ def collection(mock_http_session):
 
 @pytest.fixture
 def library(mock_db_pool, monkeypatch):
-    """The database: who is linked, each import row's id, and what was stored under it."""
+    """The database: who is linked or excluded, each import row's id, and what it stored."""
     linked = []
+    excluded = set()
     stored = {}
     ids = {}
 
     async def _execute(sql, params=None):
         mock_db_pool.cursor.rowcount = 1
+        name = str(params[0]).lower() if params else ""
         if sql == IMPORT_MEMBER_SQL:
             mock_db_pool.cursor.fetchone.return_value = None
-            if params and params[1].lower() not in {name.lower() for name in linked}:
+            kept_out = {name.lower() for name in linked}
+            if "bgg_import_exclusions" in sql:
+                kept_out |= excluded
+            if params and params[1].lower() not in kept_out:
                 user_id = len(ids) + 1
                 ids[user_id] = params[1]
                 mock_db_pool.cursor.fetchone.return_value = (user_id,)
         elif sql == LINKED_BGG_NAMES_SQL:
             mock_db_pool.cursor.fetchall.return_value = [(name,) for name in linked]
+        elif sql == EXCLUDED_BGG_NAMES_SQL:
+            mock_db_pool.cursor.fetchall.return_value = [(name,) for name in excluded]
+        elif sql == EXCLUDE_BGG_NAME_SQL:
+            excluded.add(name)
+        elif sql == ALLOW_BGG_NAME_SQL:
+            mock_db_pool.cursor.rowcount = int(name in excluded)
+            excluded.discard(name)
+        elif sql in UNLINK_BGG_USER_SQL:
+            if "bgg_import_exclusions" in sql:
+                excluded.update(name.lower() for name in linked)
+            elif "bgguser = NULL" in sql:
+                mock_db_pool.cursor.fetchone.return_value = (1,)
+                linked.clear()
         else:
             mock_db_pool.cursor.fetchall.return_value = []
 
@@ -604,7 +629,9 @@ def library(mock_db_pool, monkeypatch):
         assert games == rows
         return [name for (name,) in rows]
 
-    return SimpleNamespace(linked=linked, stored=stored, executed=_executed, deleted=_deleted)
+    return SimpleNamespace(
+        linked=linked, excluded=excluded, stored=stored, executed=_executed, deleted=_deleted
+    )
 
 
 @pytest.fixture
@@ -652,7 +679,7 @@ async def test_import_stores_members_who_are_not_linked(
         "Zed": ["3"],
     }
     assert [g["isexpansion"] for g in library.stored["Ann"]] == [False, True]
-    assert library.executed(IMPORT_MEMBER_SQL) == [("Ann",) * 3, ("Zed",) * 3]
+    assert library.executed(IMPORT_MEMBER_SQL) == [("Ann",) * 4, ("Zed",) * 4]
     assert requested() == [
         _page_url(1),
         _collection_url("Ann"),
@@ -870,7 +897,7 @@ async def test_a_member_whose_games_cannot_be_written_does_not_stop_the_others(
     execute = mock_db_pool.cursor.execute.side_effect
 
     async def _failing(sql, params=None):
-        if params in (("Bad",) * 3, ("Private",)):
+        if params in (("Bad",) * 4, ("Private",)):
             raise RuntimeError("db hiccup")
         await execute(sql, params)
 
@@ -895,7 +922,7 @@ async def test_every_write_of_the_import_holds_the_write_lock(
     execute = mock_db_pool.cursor.execute.side_effect
 
     async def _record(sql, params=None):
-        if sql != LINKED_BGG_NAMES_SQL:
+        if sql not in (LINKED_BGG_NAMES_SQL, EXCLUDED_BGG_NAMES_SQL):
             held.append(lock.locked())
         await execute(sql, params)
 
@@ -934,7 +961,7 @@ async def test_a_member_who_links_during_the_import_is_left_alone(
     lock.release()
 
     result = await task
-    assert library.executed(IMPORT_MEMBER_SQL) == [("Ann",) * 3]
+    assert library.executed(IMPORT_MEMBER_SQL) == [("Ann",) * 4]
     assert library.stored == {}
     assert (result["imported"], result["failed"]) == (0, 0)
     assert not lock.locked()
@@ -998,3 +1025,247 @@ async def test_with_the_import_off_the_sync_only_removes_imported_members(
     for sql in REMOVE_IMPORTED_EXCEPT_SQL:
         assert library.executed(sql) == [([],)]
     assert library.executed(IMPORT_MEMBER_SQL) == []
+
+
+# Keeping names out of the import
+
+
+def _said(send):
+    """The one reply, which must not ping anybody."""
+    text = _text(send)
+    allowed = send.await_args.kwargs["allowed_mentions"]
+    assert allowed.to_dict() == discord.AllowedMentions.none().to_dict()
+    send.reset_mock()
+    return text
+
+
+@pytest.fixture
+def owner(real_bot):
+    """Make the author of the messages sent by ``run`` the bot's owner."""
+    real_bot.owner_id = 4
+
+
+@pytest.mark.asyncio
+async def test_exclusion_deletes_the_entry_and_the_next_import_asks_nothing_about_it(
+    run, send, owner, library, run_import, pages, collection, requested, mock_db_pool
+):
+    execute = mock_db_pool.cursor.execute.side_effect
+
+    async def _twelve_games(sql, params=None):
+        await execute(sql, params)
+        if sql == TAKE_OVER_IMPORTED_SQL[0]:
+            mock_db_pool.cursor.rowcount = 12
+
+    mock_db_pool.cursor.execute.side_effect = _twelve_games
+    pages(_guild_xml(["meeplefan", "Ann"]))
+    collection("Ann", _items(_item(1)))
+
+    await run("!bgexclude MeepleFan")
+    assert _said(send) == "Excluded MeepleFan from the guild import and deleted 12 imported games."
+    assert library.deleted() == ["MeepleFan"]
+
+    result = await run_import()
+
+    assert not any("meeplefan" in url.lower() for url in requested())
+    assert list(library.stored) == ["Ann"]
+    assert library.executed(REMOVE_IMPORTED_EXCEPT_SQL[1]) == [(["ann"],)]
+    assert (result["imported"], result["failed"]) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_exclusion_records_and_deletes_in_one_transaction(mock_db_pool):
+    mock_db_pool.cursor.rowcount = 3
+
+    for _ in range(2):
+        assert await exclude_from_import(mock_db_pool, LOGGER, "MeepleFan") == 3
+
+    calls = [call.args for call in mock_db_pool.cursor.execute.await_args_list]
+    statements = (EXCLUDE_BGG_NAME_SQL, *TAKE_OVER_IMPORTED_SQL)
+    assert calls == [(sql, ("MeepleFan",)) for sql in statements] * 2
+    assert mock_db_pool.connection.call_count == 2
+    assert "lower(%s)" in EXCLUDE_BGG_NAME_SQL
+    assert "ON CONFLICT DO NOTHING" in EXCLUDE_BGG_NAME_SQL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing", [0, 1, 2])
+async def test_a_failed_exclusion_rolls_back(mock_db_pool, failing):
+    mock_db_pool.cursor.execute.side_effect = [*[None] * failing, RuntimeError("boom")]
+
+    with pytest.raises(RuntimeError):
+        await exclude_from_import(mock_db_pool, LOGGER, "MeepleFan")
+
+    exc_type = mock_db_pool.connection.return_value.__aexit__.await_args.args[0]
+    assert exc_type is RuntimeError
+
+
+@pytest.mark.asyncio
+async def test_allowing_a_name_ignores_case_and_says_if_it_was_excluded(mock_db_pool):
+    mock_db_pool.cursor.rowcount = 1
+    assert await allow_import(mock_db_pool, LOGGER, "MeepleFan") is True
+    mock_db_pool.cursor.rowcount = 0
+    assert await allow_import(mock_db_pool, LOGGER, "MeepleFan") is False
+
+    assert "bgguser = lower(%s)" in ALLOW_BGG_NAME_SQL
+
+
+@pytest.mark.asyncio
+async def test_excluded_bgg_names(mock_db_pool):
+    mock_db_pool.cursor.fetchall.return_value = [("meeplefan",), ("zed",)]
+
+    assert await excluded_bgg_names(mock_db_pool) == {"meeplefan", "zed"}
+
+
+@pytest.mark.asyncio
+async def test_an_exclusion_made_during_the_import_stores_nothing(
+    run, send, owner, library, run_import, pages, mock_http_session
+):
+    async def _exclude(url, **kwargs):
+        await run("!bgexclude Ann")
+        return CallbackResult(status=200, body=EMPTY)
+
+    pages(_guild_xml(["Ann"]))
+    mock_http_session.mocked.get(_collection_url("Ann"), body=_items(_item(1)))
+    mock_http_session.mocked.get(_collection_url("Ann", "boardgameexpansion"), callback=_exclude)
+
+    result = await run_import()
+
+    assert library.excluded == {"ann"}
+    assert library.stored == {}
+    assert (result["imported"], result["failed"]) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_excluding_a_linked_member_only_runs_deletes_for_imported_rows(
+    run, send, owner, library, mock_db_pool
+):
+    library.linked.append("MeepleFan")
+
+    await run("!bgexclude MeepleFan")
+
+    statements = [call.args[0] for call in mock_db_pool.cursor.execute.await_args_list]
+    assert statements == [EXCLUDE_BGG_NAME_SQL, *TAKE_OVER_IMPORTED_SQL]
+    assert library.linked == ["MeepleFan"]
+
+
+@pytest.mark.asyncio
+async def test_undo_lets_the_next_import_include_the_name(
+    run, send, owner, library, run_import, pages, collection
+):
+    library.excluded.add("ann")
+    pages(_guild_xml(["Ann"]))
+    collection("Ann", _items(_item(1)))
+
+    await run("!bgexclude ANN undo")
+    assert _said(send) == "ANN can be imported again, starting with the next sync."
+
+    await run_import()
+    assert list(library.stored) == ["Ann"]
+
+
+@pytest.mark.asyncio
+async def test_undo_of_a_name_that_is_not_excluded(run, send, owner, library):
+    await run("!bgexclude Ann undo")
+
+    assert _said(send) == "Ann is not excluded."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", ["Ann Undo", "Ann remove", "Ann undo now"])
+async def test_a_mistyped_undo_excludes_nobody(run, send, owner, library, mock_db_pool, arguments):
+    with pytest.raises(commands.UserInputError):
+        await run(f"!bgexclude {arguments}")
+
+    mock_db_pool.cursor.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unlinking_while_the_import_is_off_keeps_the_name_out_later(
+    real_bot, run, send, sync, library, pages, requested
+):
+    real_bot.config.services.bgg_guild_import_enabled = False
+    library.linked.append("MeepleFan")
+    await run("!bgunlink")
+    assert _text(send) == "Unlinked your BGG account and removed your stored games."
+    assert library.linked == []
+
+    real_bot.config.services.bgg_guild_import_enabled = True
+    pages(_guild_xml(["meeplefan"]))
+    summary = await sync()
+
+    assert summary["guild"] == {"members": 1, "imported": 0, "removed": 1, "failed": 0}
+    assert library.stored == {}
+    assert requested() == [_page_url(1)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", ["Ann", "Ann undo"])
+async def test_bgexclude_refuses_anyone_but_the_owner(
+    real_bot, run, send, library, mock_db_pool, arguments
+):
+    real_bot.owner_id = 5
+
+    with pytest.raises(commands.NotOwner):
+        await run(f"!bgexclude {arguments}")
+
+    mock_db_pool.cursor.execute.assert_not_awaited()
+    send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["", " undo"])
+async def test_bgexclude_pings_nobody(run, send, owner, library, action):
+    await run(f"!bgexclude @everyone{action}")
+
+    assert "@everyone" in _said(send)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["", " undo"])
+async def test_bgexclude_with_a_failing_database(run, send, owner, mock_db_pool, caplog, action):
+    mock_db_pool.cursor.execute.side_effect = RuntimeError("db down")
+
+    with caplog.at_level(logging.ERROR):
+        await run(f"!bgexclude Ann{action}")
+
+    assert _said(send) == "Failed to update the guild import exclusions."
+    assert "db down" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["", " undo"])
+async def test_bgexclude_writes_under_the_library_write_lock(
+    real_bot, run, send, owner, library, mock_db_pool, action
+):
+    lock = real_bot.get_cog("BoardGames")._library_write_lock
+    held = []
+
+    async def _record(sql, params=None):
+        mock_db_pool.cursor.rowcount = 1
+        held.append(lock.locked())
+
+    mock_db_pool.cursor.execute.side_effect = _record
+
+    await run(f"!bgexclude Ann{action}")
+
+    assert held and all(held)
+    assert not lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_bgexclude_offers_only_undo_as_a_slash_command(real_bot):
+    name, action = real_bot.tree.get_command("bgexclude").parameters
+
+    assert (name.name, name.required) == ("bgg_username", True)
+    assert (action.name, action.required) == ("action", False)
+    assert [choice.value for choice in action.choices] == ["undo"]
+
+
+@pytest.mark.asyncio
+async def test_bgguild_still_lists_an_excluded_member(run, send, library, pages):
+    library.excluded.add("ann")
+    pages(_guild_xml(["Ann"]))
+
+    await run()
+
+    assert "**Not linked:** Ann" in _embed(send).description

@@ -1,5 +1,5 @@
 -- BGG guild import: marks imported members, one row per BGG name, skipped by the linked sync
--- and by listusers.
+-- and by listusers, and holds the BGG names kept out of the import.
 -- Idempotent: safe to apply more than once. Apply it after 2026-12-22_bgg_library.sql, which
 -- replaces get_all_bggusers() with a version that does not skip imported members.
 -- Apply: docker compose exec -T db psql -U postgres -d darkbot < migrations/2026-12-23_bgg_guild_import.sql
@@ -28,3 +28,10 @@ $$
     FROM Users
     WHERE isenabled = TRUE AND NOT isimported;
 $$;
+
+-- BGG names the guild import skips, in lower case: added by bgexclude and bgunlink.
+CREATE TABLE IF NOT EXISTS bgg_import_exclusions
+(
+    bgguser    varchar   PRIMARY KEY,
+    excludedat timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
