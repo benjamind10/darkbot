@@ -13,9 +13,11 @@ from utils.event_vote import (
     Vote,
     cast_ballot,
     close_vote,
+    edit_reminder_message,
     load_vote,
     refresh_vote_message,
     vote_view,
+    winner,
 )
 
 VOTE = 7
@@ -75,7 +77,7 @@ class _Message:
         self.error = None
         self.gates = []
 
-    async def edit(self, *, view):
+    async def edit(self, *, view, embed=None):
         shown = [(button.item.label, button.item.disabled) for button in view.children]
         if self.gates:
             await self.gates.pop(0).wait()
@@ -243,6 +245,53 @@ async def test_click_waiting_while_the_vote_closes_does_not_reopen_it(bot, press
     await asyncio.gather(*clicks, closing)
 
     assert message.edits == [_open(1, 0), _disabled(2, 0), _disabled(2, 0)]
+
+
+@pytest.mark.asyncio
+async def test_reminder_edit_waits_for_a_click_and_shows_the_state_after_it(
+    bot, press, store, message
+):
+    gate = asyncio.Event()
+    message.gates = [gate]
+    click = asyncio.create_task(press())
+    await _settle()
+    editing = asyncio.create_task(
+        edit_reminder_message(bot, VOTE, CHANNEL, MESSAGE, discord.Embed(title="Game Night"))
+    )
+    await _settle()
+    store.closed = True
+
+    gate.set()
+    await asyncio.gather(click, editing)
+
+    assert message.edits == [_open(1, 0), _disabled(1, 0)]
+
+
+# The winner
+
+
+@pytest.mark.parametrize(
+    ("votes", "expected"),
+    [
+        ([(CATAN, 1), (AZUL, 3)], AZUL),
+        ([(CATAN, 2), (AZUL, 2)], CATAN),
+        ([(AZUL, 2), (CATAN, 2)], AZUL),
+        ([(7, 0), (AZUL, 1), (CATAN, 1)], AZUL),
+        ([(CATAN, 1)], CATAN),
+    ],
+)
+def test_winner_has_the_most_votes_and_was_offered_first_on_a_tie(votes, expected):
+    games = [{"bggid": bggid, "name": "x", "votes": count} for bggid, count in votes]
+
+    game = winner(Vote(VOTE, CHANNEL, MESSAGE, True, games))
+
+    assert game is not None and game["bggid"] == expected
+
+
+def test_vote_without_ballots_has_no_winner():
+    games = [{"bggid": bggid, "name": "x", "votes": 0} for bggid in (CATAN, AZUL)]
+
+    assert winner(Vote(VOTE, CHANNEL, MESSAGE, True, games)) is None
 
 
 # Buttons

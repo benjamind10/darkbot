@@ -8,7 +8,8 @@ from itertools import batched
 from typing import Literal
 
 import discord
-from discord.utils import format_dt
+from discord.utils import escape_markdown, format_dt
+from utils.event_vote import Vote, winner
 
 Kind = Literal["day", "hour"]
 
@@ -17,6 +18,10 @@ HOUR_BEFORE = timedelta(hours=1)
 
 # Discord allows 100 mentioned users and 2,000 characters per message.
 MENTIONS_PER_MESSAGE = 80
+
+# An embed's description holds 4,096 characters; the rest is for the line with the start.
+MAX_RESULT = 4000
+MAX_OWNER_NAME = 100
 
 EVENTS_CHANNELS_SQL = """
 SELECT guild_id, events_channel_id FROM guild_config WHERE events_channel_id IS NOT NULL;
@@ -48,10 +53,31 @@ INSERT INTO event_vote_games (reminder_id, bggid, name, position) VALUES (%s, %s
 """
 
 LIVE_POSTS_SQL = """
-SELECT id, guild_id, event_id, current_start, channel_id, message_id
+SELECT id, guild_id, event_id, current_start, channel_id, message_id, needs_edit
 FROM event_reminders
 WHERE kind = 'day' AND current_start IS NOT NULL
 ORDER BY id;
+"""
+
+# Parameters: (Discord event id). A record without a channel is not a post.
+LAST_POST_SQL = """
+SELECT id, guild_id, event_id, current_start, channel_id, message_id, needs_edit
+FROM event_reminders
+WHERE event_id = %s AND kind = 'day' AND channel_id IS NOT NULL
+ORDER BY id DESC
+LIMIT 1;
+"""
+
+# Parameters: (new start, reminder id).
+COVER_START_SQL = """
+INSERT INTO event_reminders (guild_id, event_id, start_time, kind)
+SELECT guild_id, event_id, %s::timestamptz, 'day' FROM event_reminders WHERE id = %s
+ON CONFLICT (event_id, start_time, kind) DO NOTHING;
+"""
+
+# Parameters: (new start, reminder id).
+MOVE_POST_SQL = """
+UPDATE event_reminders SET current_start = %s, needs_edit = TRUE WHERE id = %s;
 """
 
 # Parameters: (Discord event id). Rows: (id) of each post ended.
@@ -72,14 +98,15 @@ SELECT id FROM ended ORDER BY id;
 
 @dataclass(frozen=True)
 class LivePost:
-    """A 24-hour reminder whose event has not started, moved or gone away."""
+    """A posted 24-hour reminder and the start it serves; `last_post` gives None once it is over."""
 
     id: int
     guild_id: int
     event_id: int
-    current_start: datetime
+    current_start: datetime | None
     channel_id: int
     message_id: int | None
+    needs_edit: bool
 
 
 def due_reminder(now: datetime, start: datetime, created: datetime) -> Kind | None:
@@ -161,6 +188,39 @@ async def live_posts(db_pool) -> dict[int, list[LivePost]]:
             return dict(posts)
 
 
+async def last_post(db_pool, event_id: int) -> LivePost | None:
+    """The event's newest 24-hour reminder that was posted, live or over."""
+    async with db_pool.connection() as conn:
+        async with conn.cursor() as cursor:
+            await cursor.execute(LAST_POST_SQL, (event_id,))
+            row = await cursor.fetchone()
+            return LivePost(*row) if row is not None else None
+
+
+async def move_post(db_pool, post_id: int, new_start: datetime, reopen: bool) -> None:
+    """Have a 24-hour reminder serve another start, which then counts as reminded.
+
+    Its ballots stay. With reopen, a closed vote takes ballots again.
+    """
+    async with db_pool.connection() as conn:
+        async with conn.cursor() as cursor:
+            await cursor.execute(COVER_START_SQL, (new_start, post_id))
+            await cursor.execute(MOVE_POST_SQL, (new_start, post_id))
+            if reopen:
+                await cursor.execute(
+                    "UPDATE event_votes SET closed_at = NULL WHERE reminder_id = %s", (post_id,)
+                )
+
+
+async def mark_edited(db_pool, post_id: int) -> None:
+    """Record that a moved reminder's message needs no further edit."""
+    async with db_pool.connection() as conn:
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                "UPDATE event_reminders SET needs_edit = FALSE WHERE id = %s", (post_id,)
+            )
+
+
 async def end_posts(db_pool, event_id: int) -> list[int]:
     """End an event's 24-hour reminders, close their votes, and return the reminders' ids."""
     async with db_pool.connection() as conn:
@@ -186,13 +246,46 @@ async def save_message(db_pool, reminder_id: int, message_id: int) -> None:
             )
 
 
-def reminder_embed(event) -> discord.Embed:
-    """The event's name, link and start, shown in each reader's own time zone."""
+def _name_list(names: Sequence[str], limit: int) -> str:
+    """The names, cut to the limit with a count of those left out."""
+    shown = [escape_markdown(name[:MAX_OWNER_NAME]) for name in names]
+    text = ", ".join(shown)
+    while len(text) > limit:
+        shown.pop()
+        text = f"{', '.join(shown)} and {len(names) - len(shown)} more"
+    return text
+
+
+def result_text(
+    vote: Vote | None, interested: Sequence[str] = (), others: Sequence[str] = ()
+) -> str:
+    """How the vote ended, and who owns the winner: interested members, or else the others."""
+    if vote is None:
+        return "No game vote was held."
+    game = winner(vote)
+    if game is None:
+        return "No votes were cast, so there is no winner."
+
+    votes = f"{game['votes']} vote{'' if game['votes'] == 1 else 's'}"
+    text = f"Winner: **{escape_markdown(game['name'])}** ({votes})\n"
+    if not interested and not others:
+        return f"{text}Nobody in the library owns it any more."
+    label = "Owned by: "
+    note = "" if interested else " (not marked Interested)"
+    room = MAX_RESULT - len(text) - len(label) - len(note)
+    return f"{text}{label}{_name_list(interested or others, room)}{note}"
+
+
+def reminder_embed(event, result: str | None = None) -> discord.Embed:
+    """The event's name, link and start in each reader's own time zone, then the vote's result."""
     start = event.start_time
+    description = f"Starts {format_dt(start, 'R')} ({format_dt(start, 'F')})"
+    if result is not None:
+        description += f"\n\n{result}"
     return discord.Embed(
         title=event.name,
         url=event.url,
-        description=f"Starts {format_dt(start, 'R')} ({format_dt(start, 'F')})",
+        description=description,
         color=discord.Color.blue(),
     )
 

@@ -10,6 +10,7 @@ from discord.ext import commands
 from utils.boardgames import BGG_CREDIT_FOOTER
 from utils.library import (
     EVENT_GAMES_SQL,
+    GAME_OWNERS_SQL,
     LINKED_MEMBERS_SQL,
     OWNERS_SQL,
     PLAYABLE_SQL,
@@ -18,6 +19,7 @@ from utils.library import (
     find_event_games,
     find_owners,
     find_playable,
+    game_owners,
     linked_members,
     suggest_tags,
 )
@@ -99,6 +101,19 @@ def test_owners_sql_only_counts_owned_games_of_linked_enabled_members():
     assert "u.isenabled = TRUE" in sql
     assert "GROUP BY bggid" in sql
     assert "ILIKE %s" in sql
+
+
+@pytest.mark.asyncio
+async def test_game_owners_tells_the_given_users_from_the_others(mock_db_pool):
+    mock_db_pool.cursor.fetchall.return_value = [("Ana", True), ("Ben", False), ("Cy", True)]
+
+    assert await game_owners(mock_db_pool, 13, [1, 3]) == (["Ana", "Cy"], ["Ben"])
+    assert _executed(mock_db_pool) == [(GAME_OWNERS_SQL, ([1, 3], 13))]
+
+
+def test_game_owners_sql_only_counts_owned_games_of_linked_enabled_members():
+    sql = " ".join(GAME_OWNERS_SQL.split())
+    assert "bg.own = TRUE AND u.bgguser IS NOT NULL AND u.isenabled = TRUE" in sql
 
 
 @pytest.mark.asyncio

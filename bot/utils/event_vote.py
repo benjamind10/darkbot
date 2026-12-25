@@ -89,6 +89,12 @@ async def close_vote(db_pool, vote_id: int) -> bool:
             return await cursor.fetchone() is not None
 
 
+def winner(vote: Vote) -> dict | None:
+    """The game with the most votes, the one offered first on a tie; None without votes."""
+    leader = max(vote.games, key=lambda game: game["votes"])
+    return leader if leader["votes"] else None
+
+
 def _button_label(game: dict) -> str:
     count = f" ({game['votes']})"
     return game["name"][: MAX_BUTTON_LABEL - len(count)] + count
@@ -146,9 +152,14 @@ def vote_view(vote: Vote) -> discord.ui.View:
     return view
 
 
+def _lock(vote_id: int) -> asyncio.Lock:
+    """Held while a vote is read and its message edited, so that the newest state wins."""
+    return _locks.setdefault(vote_id, asyncio.Lock())
+
+
 async def _redraw(bot, vote_id: int, edit: Callable[[Vote], Awaitable]) -> Vote | None:
-    """Read the vote and edit its message, one at a time per vote so that the newest state wins."""
-    async with _locks.setdefault(vote_id, asyncio.Lock()):
+    """Read the vote and edit its message; a failed edit is logged, not raised."""
+    async with _lock(vote_id):
         vote = await load_vote(bot.db_pool, vote_id)
         if vote is not None:
             try:
@@ -172,3 +183,16 @@ async def refresh_vote_message(bot, vote_id: int) -> None:
         await _redraw(bot, vote_id, edit)
     except Exception as e:
         bot.logger.exception(f"Events | Could not read vote {vote_id}: {e}")
+
+
+async def edit_reminder_message(
+    bot, reminder_id: int, channel_id: int, message_id: int, embed: discord.Embed
+) -> None:
+    """Replace a 24-hour reminder's embed and redraw its buttons, if it has a vote."""
+    message = bot.get_partial_messageable(channel_id).get_partial_message(message_id)
+    async with _lock(reminder_id):
+        vote = await load_vote(bot.db_pool, reminder_id)
+        if vote is None:
+            await message.edit(embed=embed)
+        else:
+            await message.edit(embed=embed, view=vote_view(vote))

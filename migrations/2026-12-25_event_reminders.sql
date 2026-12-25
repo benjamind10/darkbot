@@ -11,10 +11,11 @@ CREATE TABLE IF NOT EXISTS event_reminders (
     event_id   BIGINT      NOT NULL,             -- Discord's id, not events.id
     start_time TIMESTAMPTZ NOT NULL,
     kind       VARCHAR(10) NOT NULL CHECK (kind IN ('day', 'hour')),
-    channel_id BIGINT      NOT NULL,
+    channel_id BIGINT,                           -- NULL: start covered by a post that moved to it
     message_id BIGINT,                           -- NULL until Discord confirms the post
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     current_start TIMESTAMPTZ,                   -- 'day' rows: the start this post serves now; NULL once it is over
+    needs_edit BOOLEAN     NOT NULL DEFAULT FALSE,   -- the post still shows an old start or old buttons
     UNIQUE (event_id, start_time, kind)
 );
 

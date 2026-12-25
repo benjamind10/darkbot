@@ -14,9 +14,12 @@ from utils.event_reminders import (
     LivePost,
     claim_reminder,
     due_reminder,
+    last_post,
     live_posts,
     mention_batches,
+    move_post,
     reminder_embed,
+    result_text,
 )
 from utils.event_vote import Vote
 
@@ -98,6 +101,60 @@ def test_embed_names_links_and_times_the_event():
     assert embed.description == f"Starts <t:{stamp}:R> (<t:{stamp}:F>)"
 
 
+def _vote(*votes, name="Catan"):
+    games = [{"bggid": 13 + i, "name": name, "votes": count} for i, count in enumerate(votes)]
+    return Vote(1, CHANNEL, 1001, True, games)
+
+
+@pytest.mark.parametrize(
+    ("vote", "interested", "others", "expected"),
+    [
+        (_vote(3), ["Ana", "Cy"], ["Dee"], "Winner: **Catan** (3 votes)\nOwned by: Ana, Cy"),
+        (
+            _vote(1),
+            [],
+            ["Dee"],
+            "Winner: **Catan** (1 vote)\nOwned by: Dee (not marked Interested)",
+        ),
+        (
+            _vote(3),
+            [],
+            [],
+            "Winner: **Catan** (3 votes)\nNobody in the library owns it any more.",
+        ),
+        (_vote(0, 0), [], [], "No votes were cast, so there is no winner."),
+        (None, [], [], "No game vote was held."),
+        (
+            _vote(2, name="*Azul*"),
+            ["a_b_c"],
+            [],
+            "Winner: **\\*Azul\\*** (2 votes)\nOwned by: a\\_b\\_c",
+        ),
+    ],
+)
+def test_result_text(vote, interested, others, expected):
+    assert result_text(vote, interested, others) == expected
+
+
+@pytest.mark.parametrize("name", ["Catan", "_" * 1000], ids=["short", "long"])
+@pytest.mark.parametrize("interested", [True, False])
+def test_long_owner_list_is_cut_between_names_to_fit_the_embed(name, interested):
+    owners = [f"Member_{i:03}" for i in range(500)]
+    event = SimpleNamespace(name="Game Night", url="https://discord.com/events/1/2")
+    event.start_time = START
+
+    result = result_text(_vote(3, name=name), *((owners, []) if interested else ([], owners)))
+
+    assert len(reminder_embed(event, result).description or "") <= 4096
+    listed = result.split("Owned by: ")[1].removesuffix(" (not marked Interested)")
+    assert ("not marked Interested" in result) is not interested
+    names, more = listed.rsplit(" and ", 1)
+    shown = names.split(", ")
+    assert shown == [owner.replace("_", "\\_") for owner in owners[: len(shown)]]
+    assert more == f"{500 - len(shown)} more"
+    assert len(shown) > 100
+
+
 def _user(uid, bot=False):
     return SimpleNamespace(id=uid, bot=bot, mention=f"<@{uid}>")
 
@@ -124,6 +181,8 @@ class _Records:
         self.rows = {}
         self.next_id = 1
         self.live = {}
+        self.unedited = set()
+        self.owners = []
         self.votes = {}
         self.linked = set()
         self.games = []
@@ -159,18 +218,41 @@ class _Records:
         self.rows[reminder_id]["message_id"] = message_id
 
     async def live_posts(self, _db_pool):
-        posts = [
-            LivePost(
-                reminder_id,
-                GUILD,
-                self.rows[reminder_id]["key"][0],
-                start,
-                self.rows[reminder_id]["channel_id"],
-                self.rows[reminder_id]["message_id"],
-            )
-            for reminder_id, start in self.live.items()
-        ]
+        posts = [self._post(reminder_id) for reminder_id in self.live]
         return {GUILD: posts} if posts else {}
+
+    def _post(self, reminder_id):
+        row = self.rows[reminder_id]
+        return LivePost(
+            reminder_id,
+            GUILD,
+            row["key"][0],
+            self.live.get(reminder_id),
+            row["channel_id"],
+            row["message_id"],
+            reminder_id in self.unedited,
+        )
+
+    async def last_post(self, _db_pool, event_id):
+        posted = [
+            reminder_id
+            for reminder_id, row in self.rows.items()
+            if row["key"][0] == event_id and row["key"][2] == "day" and row["channel_id"]
+        ]
+        return self._post(max(posted)) if posted else None
+
+    async def move_post(self, _db_pool, post_id, new_start, reopen):
+        key = (self.rows[post_id]["key"][0], new_start, "day")
+        if all(row["key"] != key for row in self.rows.values()):
+            self.rows[self.next_id] = {"key": key, "channel_id": None, "message_id": None}
+        self.next_id += 1
+        self.live[post_id] = new_start
+        self.unedited.add(post_id)
+        if reopen and post_id in self.votes:
+            self.votes[post_id]["closed"] = False
+
+    async def mark_edited(self, _db_pool, post_id):
+        self.unedited.remove(post_id)
 
     async def end_posts(self, _db_pool, event_id):
         ended = [i for i in self.live if self.rows[i]["key"][0] == event_id]
@@ -199,6 +281,13 @@ class _Records:
     async def find_event_games(self, _db_pool, _user_ids, _head_count, *, limit, filters):
         return self.games[:limit]
 
+    async def game_owners(self, _db_pool, bggid, user_ids):
+        owners = [(name, uid) for game, name, uid in self.owners if game == bggid]
+        return (
+            [name for name, uid in owners if uid in user_ids],
+            [name for name, uid in owners if uid not in user_ids],
+        )
+
     def claimed_events(self):
         return [row["key"][0] for row in self.rows.values()]
 
@@ -216,6 +305,11 @@ def records(monkeypatch):
         "end_posts",
         "close_vote",
         "load_vote",
+        "last_post",
+        "move_post",
+        "mark_edited",
+        "linked_members",
+        "game_owners",
     ):
         monkeypatch.setattr(f"bot.cogs.Events.{name}", getattr(fake, name))
     monkeypatch.setattr("utils.event_vote.load_vote", fake.load_vote)
@@ -683,15 +777,33 @@ async def test_event_canceled_while_its_reminder_is_sent_gets_disabled_buttons(
 # Closing the vote
 
 
+class _Edits(list):
+    """Each edit of a posted message: its channel, its id, and which buttons it disabled.
+
+    `embeds` holds the new descriptions, and `errors` is raised first, one per edit.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.embeds = []
+        self.errors = []
+        self.calls = 0
+
+
 @pytest.fixture
 def message_edits(bot):
-    """Each edit of a posted message: its channel, its id, and which buttons it disabled."""
-    edits = []
+    edits = _Edits()
 
     def _messageable(channel_id):
         def _message(message_id):
-            async def _edit(*, view):
-                edits.append((channel_id, message_id, [b.item.disabled for b in view.children]))
+            async def _edit(*, view=None, embed=None):
+                edits.calls += 1
+                if edits.errors:
+                    raise edits.errors.pop(0)
+                disabled = None if view is None else [b.item.disabled for b in view.children]
+                edits.append((channel_id, message_id, disabled))
+                if embed is not None:
+                    edits.embeds.append(embed.description)
 
             return SimpleNamespace(edit=_edit)
 
@@ -781,19 +893,6 @@ async def test_unreadable_event_keeps_its_vote_open(run_loop, library, voting, c
     assert list(library.live) == [1]
     assert voting.vote["closed"] is False
     assert "Discord said no" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_moved_event_ends_its_post_and_gets_a_new_vote(run_loop, library, channel, voting):
-    voting.event.start_time += _hours(2)
-
-    await run_loop(voting.guild)
-
-    assert voting.vote["closed"] is True
-    assert voting.edits == BUTTONS_DISABLED
-    assert library.live == {2: voting.event.start_time}
-    assert library.votes[2]["closed"] is False
-    assert len(channel.posts) == 2
 
 
 @pytest.mark.asyncio
@@ -890,6 +989,459 @@ async def test_vote_without_a_saved_message_closes_and_logs_the_skipped_edit(
     assert "message of vote 1 is unknown" in caplog.text
 
 
+# Announcing the winner
+
+
+def _result(post):
+    return post["embed"].description.split("\n\n", 1)[1]
+
+
+def _count(vote, *votes):
+    for game, count in zip(vote["games"], votes, strict=True):
+        game["votes"] = count
+
+
+@pytest.mark.asyncio
+async def test_hour_reminder_names_the_winner_and_its_interested_owners(
+    run_loop, library, channel, voting, at
+):
+    library.owners = [(99, "Ana", 1), (99, "Dee", 4), (100, "Ben", 1)]
+    _count(voting.vote, 1, 3)
+    at(voting.event.start_time - _hours(1))
+
+    await run_loop(voting.guild)
+
+    assert channel.posts[1]["content"] == "<@1>"
+    assert _result(channel.posts[1]) == "Winner: **Game 1** (3 votes)\nOwned by: Ana"
+
+
+@pytest.mark.asyncio
+async def test_owner_who_dropped_out_is_named_as_not_interested(
+    run_loop, library, channel, voting, at
+):
+    library.owners = [(100, "Ana", 1)]
+    _count(voting.vote, 1, 0)
+    voting.event._users = []
+    at(voting.event.start_time - _hours(1))
+
+    await run_loop(voting.guild)
+
+    assert _result(channel.posts[1]) == (
+        "Winner: **Game 0** (1 vote)\nOwned by: Ana (not marked Interested)"
+    )
+
+
+@pytest.mark.asyncio
+async def test_hour_reminder_says_when_nobody_voted(run_loop, channel, voting, at):
+    at(voting.event.start_time - _hours(1))
+
+    await run_loop(voting.guild)
+
+    assert _result(channel.posts[1]) == "No votes were cast, so there is no winner."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("days_old", "posts"), [(30, 2), (0, 1)])
+async def test_hour_reminder_says_when_no_vote_was_held(run_loop, channel, at, days_old, posts):
+    event = _Event(users=[_user(2)], created=datetime.now(UTC) - timedelta(days=days_old))
+    guild = _guild(channel, event)
+    await run_loop(guild)
+
+    at(event.start_time - _hours(1))
+    await run_loop(guild)
+
+    assert len(channel.posts) == posts
+    assert _result(channel.posts[-1]) == "No game vote was held."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["game_owners", "linked_members", "last_post", "load_vote"])
+async def test_unreadable_result_releases_the_claim_and_the_winner_stays(
+    run_loop, library, channel, voting, at, monkeypatch, caplog, query
+):
+    library.owners = [(100, "Ana", 1)]
+    _count(voting.vote, 2, 1)
+    at(voting.event.start_time - _hours(1))
+    with monkeypatch.context() as patch:
+        patch.setattr(f"bot.cogs.Events.{query}", AsyncMock(side_effect=RuntimeError("db down")))
+        await run_loop(voting.guild)
+    assert len(channel.posts) == 1
+    assert list(library.rows) == [1]
+    assert voting.vote["closed"] is True
+    assert "db down" in caplog.text
+
+    await run_loop(voting.guild)
+    assert _result(channel.posts[1]) == "Winner: **Game 0** (2 votes)\nOwned by: Ana"
+
+
+# Rescheduled events
+
+
+BUTTONS_ENABLED = [(CHANNEL, 1001, [False, False])]
+
+
+def _votes(vote):
+    return [game["votes"] for game in vote["games"]]
+
+
+def _shown_start(moment):
+    stamp = int(moment.timestamp())
+    return f"Starts <t:{stamp}:R> (<t:{stamp}:F>)"
+
+
+@pytest.mark.asyncio
+async def test_small_move_keeps_the_vote_and_shows_the_new_time(
+    run_loop, library, channel, voting, at
+):
+    _count(voting.vote, 1, 2)
+    old_start = voting.event.start_time
+    voting.event.start_time += timedelta(minutes=30)
+
+    await run_loop(voting.guild)
+    at(old_start - _hours(1))
+    await run_loop(voting.guild)
+
+    assert len(channel.posts) == 1
+    assert voting.edits == BUTTONS_ENABLED
+    assert voting.edits.embeds == [_shown_start(voting.event.start_time)]
+    assert library.live == {1: voting.event.start_time}
+    assert _votes(voting.vote) == [1, 2]
+    assert voting.vote["closed"] is False
+
+    at(voting.event.start_time - _hours(1))
+    await run_loop(voting.guild)
+    assert voting.vote["closed"] is True
+    assert "Winner: **Game 1**" in _result(channel.posts[1])
+
+
+@pytest.mark.asyncio
+async def test_move_to_exactly_a_day_away_keeps_the_vote(run_loop, library, channel, voting, at):
+    now = datetime.now(UTC)
+    at(now)
+    voting.event.start_time = now + _hours(24)
+
+    await run_loop(voting.guild)
+
+    assert library.live == {1: voting.event.start_time}
+    assert voting.vote["closed"] is False
+    assert len(channel.posts) == 1
+
+
+@pytest.mark.asyncio
+async def test_move_beyond_a_day_away_ends_the_vote_and_starts_an_empty_one_later(
+    run_loop, library, channel, voting, at
+):
+    _count(voting.vote, 1, 2)
+    now = datetime.now(UTC)
+    at(now)
+    voting.event.start_time = now + _hours(24) + SECOND
+
+    await run_loop(voting.guild)
+    assert library.live == {}
+    assert voting.vote["closed"] is True
+    assert voting.edits == BUTTONS_DISABLED
+    assert len(channel.posts) == 1
+
+    at(now + SECOND)
+    await run_loop(voting.guild)
+    assert library.live == {2: voting.event.start_time}
+    assert _votes(library.votes[2]) == [0, 0]
+    assert library.votes[2]["closed"] is False
+    assert len(channel.posts) == 2
+
+
+@pytest.mark.asyncio
+async def test_move_into_the_last_hour_posts_only_the_result(run_loop, channel, voting, at):
+    _count(voting.vote, 1, 2)
+    now = datetime.now(UTC)
+    at(now)
+    voting.event.start_time = now + timedelta(minutes=40)
+
+    await run_loop(voting.guild)
+    await run_loop(voting.guild)
+
+    assert voting.vote["closed"] is True
+    assert voting.edits == BUTTONS_DISABLED
+    assert voting.edits.embeds == [_shown_start(voting.event.start_time)]
+    assert len(channel.posts) == 2
+    assert "Winner: **Game 1** (2 votes)" in _result(channel.posts[1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("back_to", ["first", "second"])
+async def test_move_near_then_far_then_back_serves_the_start_with_the_same_post(
+    run_loop, library, channel, voting, back_to
+):
+    _count(voting.vote, 1, 2)
+    first = voting.event.start_time
+    second = first + _hours(2)
+    for start in (second, first + timedelta(days=10)):
+        voting.event.start_time = start
+        await run_loop(voting.guild)
+    assert library.live == {}
+    assert voting.vote["closed"] is True
+
+    voting.event.start_time = first if back_to == "first" else second
+    await run_loop(voting.guild)
+    await run_loop(voting.guild)
+
+    assert len(channel.posts) == 1
+    assert library.live == {1: voting.event.start_time}
+    assert voting.vote["closed"] is False
+    assert _votes(voting.vote) == [1, 2]
+    assert voting.edits == [*BUTTONS_ENABLED, *BUTTONS_DISABLED, *BUTTONS_ENABLED]
+    assert voting.edits.embeds[-1] == _shown_start(voting.event.start_time)
+
+
+@pytest.mark.asyncio
+async def test_move_back_in_the_last_hour_announces_the_closed_vote(run_loop, channel, voting, at):
+    _count(voting.vote, 1, 2)
+    first = voting.event.start_time
+    voting.event.start_time += timedelta(days=10)
+    await run_loop(voting.guild)
+
+    voting.event.start_time = first
+    at(first - timedelta(minutes=30))
+    await run_loop(voting.guild)
+
+    assert voting.vote["closed"] is True
+    assert voting.edits[-1:] == BUTTONS_DISABLED
+    assert len(channel.posts) == 2
+    assert "Winner: **Game 1**" in _result(channel.posts[1])
+
+
+@pytest.mark.asyncio
+async def test_move_back_near_an_earlier_start_keeps_the_newer_vote(
+    run_loop, library, channel, voting, at
+):
+    first = voting.event.start_time
+    now = first - _hours(5)
+    at(now)
+    voting.event.start_time = now + _hours(25)
+    await run_loop(voting.guild)
+    at(now + _hours(1))
+    await run_loop(voting.guild)
+    assert len(channel.posts) == 2
+    _count(library.votes[2], 0, 4)
+
+    voting.event.start_time = first
+    await run_loop(voting.guild)
+
+    assert len(channel.posts) == 2
+    assert library.live == {2: first}
+    assert _votes(library.votes[2]) == [0, 4]
+    assert library.votes[2]["closed"] is False
+    assert voting.vote["closed"] is True
+
+
+@pytest.mark.asyncio
+async def test_move_after_the_hour_reminder_reopens_the_vote(run_loop, channel, voting, at):
+    _count(voting.vote, 2, 1)
+    now = voting.event.start_time - timedelta(minutes=30)
+    at(now)
+    await run_loop(voting.guild)
+    assert "Winner: **Game 0**" in _result(channel.posts[1])
+
+    voting.event.start_time = now + _hours(5)
+    await run_loop(voting.guild)
+    assert voting.vote["closed"] is False
+    assert _votes(voting.vote) == [2, 1]
+    assert voting.edits == [*BUTTONS_DISABLED, *BUTTONS_ENABLED]
+    assert len(channel.posts) == 2
+
+    _count(voting.vote, 1, 2)
+    at(now + _hours(4))
+    await run_loop(voting.guild)
+    assert voting.vote["closed"] is True
+    assert len(channel.posts) == 3
+    assert "Winner: **Game 1**" in _result(channel.posts[2])
+
+
+@pytest.mark.asyncio
+async def test_move_far_after_the_hour_reminder_leads_to_an_empty_vote(
+    run_loop, library, channel, voting, at
+):
+    _count(voting.vote, 2, 1)
+    now = voting.event.start_time - timedelta(minutes=30)
+    at(now)
+    await run_loop(voting.guild)
+    voting.event.start_time = now + timedelta(days=3)
+    await run_loop(voting.guild)
+    assert library.live == {}
+    assert len(channel.posts) == 2
+
+    at(now + timedelta(days=2))
+    await run_loop(voting.guild)
+    assert len(channel.posts) == 3
+    ((post_id, start),) = library.live.items()
+    assert start == voting.event.start_time
+    assert _votes(library.votes[post_id]) == [0, 0]
+
+
+@pytest.mark.asyncio
+async def test_postponement_seen_after_the_old_start_keeps_the_vote(
+    run_loop, library, channel, voting, at
+):
+    _count(voting.vote, 1, 2)
+    at(voting.event.start_time + _hours(1))
+    voting.event.start_time += _hours(3)
+
+    await run_loop(voting.guild)
+
+    assert len(channel.posts) == 1
+    assert library.live == {1: voting.event.start_time}
+    assert voting.vote["closed"] is False
+    assert _votes(voting.vote) == [1, 2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_start_seen_again", [False, True])
+async def test_next_occurrence_of_a_recurring_event_gets_an_empty_vote(
+    run_loop, library, channel, voting, at, old_start_seen_again
+):
+    _count(voting.vote, 1, 2)
+    now = voting.event.start_time + _hours(3)
+    at(voting.event.start_time)
+    voting.event.status = discord.EventStatus.active
+    await run_loop(voting.guild)
+
+    at(now)
+    voting.event.status = discord.EventStatus.scheduled
+    if old_start_seen_again:
+        await run_loop(voting.guild)
+        assert library.live == {}
+    voting.event.start_time = now + _hours(21)
+    await run_loop(voting.guild)
+
+    assert len(channel.posts) == 2
+    assert library.live == {2: voting.event.start_time}
+    assert _votes(library.votes[2]) == [0, 0]
+    assert voting.vote["closed"] is True
+
+
+@pytest.mark.asyncio
+async def test_next_occurrence_without_a_day_reminder_does_not_announce_the_last_vote(
+    run_loop, channel, voting, at
+):
+    _count(voting.vote, 1, 2)
+    voting.event.status = discord.EventStatus.active
+    await run_loop(voting.guild)
+
+    voting.event.status = discord.EventStatus.scheduled
+    voting.event.start_time += timedelta(days=7)
+    at(voting.event.start_time - timedelta(minutes=30))
+    await run_loop(voting.guild)
+
+    assert len(channel.posts) == 2
+    assert _result(channel.posts[1]) == "No game vote was held."
+
+
+@pytest.mark.asyncio
+async def test_moved_post_without_a_vote_shows_the_new_time(
+    run_loop, records, channel, message_edits
+):
+    event = _Event(users=[_user(1)])
+    guild = _guild(channel, event)
+    await run_loop(guild)
+    event.start_time += _hours(2)
+
+    await run_loop(guild)
+
+    assert message_edits == [(CHANNEL, 1001, None)]
+    assert message_edits.embeds == [_shown_start(event.start_time)]
+    assert channel.calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "calls", "edited"),
+    [
+        (_http_error(discord.DiscordServerError, 500), 2, BUTTONS_ENABLED),
+        (_http_error(discord.NotFound, 404), 1, []),
+    ],
+)
+async def test_failed_edit_of_a_moved_post_is_retried_unless_the_message_is_gone(
+    run_loop, library, voting, error, calls, edited
+):
+    voting.edits.errors = [error]
+    voting.event.start_time += _hours(2)
+
+    for _ in range(3):
+        await run_loop(voting.guild)
+
+    assert voting.edits.calls == calls
+    assert voting.edits == edited
+    assert library.unedited == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("cls", "status"), [(discord.HTTPException, 500), (discord.NotFound, 404)])
+async def test_failed_edit_does_not_hold_back_the_result_or_the_next_event(
+    run_loop, channel, voting, at, cls, status
+):
+    now = datetime.now(UTC)
+    at(now)
+    voting.edits.errors = [_http_error(cls, status)]
+    voting.event.start_time = now + timedelta(minutes=40)
+    other = _Event(serial=1, name="Other")
+    voting.guild.fetch_scheduled_events.return_value = [voting.event, other]
+
+    await run_loop(voting.guild)
+
+    assert [post["embed"].title for post in channel.posts[1:]] == ["Game Night", "Other"]
+
+
+@pytest.mark.asyncio
+async def test_moved_post_with_an_unknown_message_is_logged_once(run_loop, library, voting, caplog):
+    library.rows[1]["message_id"] = None
+    voting.event.start_time += _hours(2)
+
+    with caplog.at_level(logging.WARNING):
+        await run_loop(voting.guild)
+        await run_loop(voting.guild)
+
+    assert library.live == {1: voting.event.start_time}
+    assert voting.edits.calls == 0
+    assert caplog.text.count("message of reminder 1 is unknown") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("way", ["near", "back"])
+async def test_failed_move_posts_nothing_until_it_succeeds(
+    run_loop, library, channel, voting, at, monkeypatch, caplog, way
+):
+    _count(voting.vote, 1, 2)
+    first = voting.event.start_time
+    if way == "back":
+        voting.event.start_time += timedelta(days=10)
+        await run_loop(voting.guild)
+        voting.event.start_time = first
+    else:
+        voting.event.start_time -= timedelta(minutes=10)
+    at(voting.event.start_time - timedelta(minutes=30))
+    with monkeypatch.context() as patch:
+        patch.setattr("bot.cogs.Events.move_post", AsyncMock(side_effect=RuntimeError("db down")))
+        await run_loop(voting.guild)
+    assert len(channel.posts) == 1
+    assert "db down" in caplog.text
+
+    await run_loop(voting.guild)
+    assert len(channel.posts) == 2
+    assert "Winner: **Game 1**" in _result(channel.posts[1])
+
+
+@pytest.mark.asyncio
+async def test_post_moves_after_reminders_are_turned_off(run_loop, library, channel, voting):
+    library.channels = {}
+    voting.event.start_time += _hours(2)
+
+    await run_loop(voting.guild)
+
+    assert library.live == {1: voting.event.start_time}
+    assert voting.edits.embeds == [_shown_start(voting.event.start_time)]
+    assert len(channel.posts) == 1
+
+
 # Storing
 
 
@@ -920,8 +1472,8 @@ async def test_reminder_already_claimed_stores_no_vote(mock_db_pool):
 
 @pytest.mark.asyncio
 async def test_live_posts_are_grouped_by_server(mock_db_pool):
-    rows = [(1, 10, 5, START, CHANNEL, 1001), (2, 11, 6, START, CHANNEL, None)]
-    mock_db_pool.cursor.fetchall.return_value = [*rows, (3, 10, 7, START, CHANNEL, 1003)]
+    rows = [(1, 10, 5, START, CHANNEL, 1001, False), (2, 11, 6, START, CHANNEL, None, True)]
+    mock_db_pool.cursor.fetchall.return_value = [*rows, (3, 10, 7, START, CHANNEL, 1003, False)]
 
     posts = await live_posts(mock_db_pool)
 
@@ -930,6 +1482,27 @@ async def test_live_posts_are_grouped_by_server(mock_db_pool):
         11: [2],
     }
     assert posts[11] == [LivePost(*rows[1])]
+
+
+@pytest.mark.asyncio
+async def test_last_post_is_never_a_record_without_a_channel(mock_db_pool):
+    row = (1, 10, 5, None, CHANNEL, 1001, False)
+    mock_db_pool.cursor.fetchone.side_effect = [row, None]
+
+    assert await last_post(mock_db_pool, 5) == LivePost(*row)
+    assert await last_post(mock_db_pool, 6) is None
+    assert "channel_id IS NOT NULL" in mock_db_pool.cursor.execute.await_args.args[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reopen", [True, False])
+async def test_move_is_one_transaction_and_reopens_only_when_asked(mock_db_pool, reopen):
+    await move_post(mock_db_pool, 1, START, reopen)
+
+    mock_db_pool.connection.assert_called_once_with()
+    statements = [call.args[0] for call in mock_db_pool.cursor.execute.await_args_list]
+    assert any("ON CONFLICT (event_id, start_time, kind) DO NOTHING" in sql for sql in statements)
+    assert any("closed_at = NULL" in sql for sql in statements) is reopen
 
 
 # Who is mentioned

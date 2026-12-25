@@ -7,6 +7,7 @@ interested members in the server's events channel, with a vote on the games that
 Also handles Discord bot events like guild joins and removals.
 """
 
+from dataclasses import replace
 from datetime import datetime
 from itertools import batched
 from time import monotonic
@@ -18,6 +19,7 @@ from discord.ext import commands, tasks
 from utils.discord_context import defer_if_interaction, send_for_context
 from utils.event_picks import fitting_games, interested_members
 from utils.event_reminders import (
+    DAY_BEFORE,
     HOUR_BEFORE,
     MENTIONS_PER_MESSAGE,
     Kind,
@@ -26,10 +28,14 @@ from utils.event_reminders import (
     due_reminder,
     end_posts,
     events_channels,
+    last_post,
     live_posts,
+    mark_edited,
     mention_batches,
+    move_post,
     release_reminder,
     reminder_embed,
+    result_text,
     save_message,
     sent_reminders,
     set_events_channel,
@@ -38,10 +44,13 @@ from utils.event_vote import (
     VOTE_GAMES,
     EventVoteButton,
     close_vote,
+    edit_reminder_message,
     load_vote,
     refresh_vote_message,
     vote_view,
+    winner,
 )
+from utils.library import game_owners, linked_members
 
 REMINDER_PERMISSIONS = {
     "view_channel": "View Channel",
@@ -129,20 +138,27 @@ class Events(commands.Cog):
             return
 
         sent = await sent_reminders(self.bot.db_pool, [event.id for event in events])
+        has_post = {post.event_id for post in posts}
         for event in events:
+            start = event.start_time
             created = discord.utils.snowflake_time(event.id)
-            kind = due_reminder(now, event.start_time, created)
-            if kind is None or (event.id, event.start_time, kind) in sent:
-                continue
+            kind = due_reminder(now, start, created)
             try:
-                await self._remind_event(guild, event, kind, channel_id)
+                if (
+                    event.id not in has_post
+                    and now < start <= now + DAY_BEFORE
+                    and (event.id, start, "day") in sent
+                ):
+                    await self._revive_post(event, now)
+                if kind is not None and (event.id, start, kind) not in sent:
+                    await self._remind_event(guild, event, kind, channel_id)
             except Exception as e:
                 self.logger.exception(f"Events | Reminder failed for event {event.id}: {e}")
 
     async def _check_posts(
         self, guild, posts: list[LivePost], listed: dict, now: datetime
     ) -> set[int]:
-        """End the posts and close the votes that are over; return the events that failed."""
+        """End, move or edit the posts and close the votes; return the events that failed."""
         failed = set()
         for post in posts:
             try:
@@ -162,12 +178,52 @@ class Events(commands.Cog):
                 await self._end_posts(post.event_id)
                 return
 
-        if event.status != discord.EventStatus.scheduled or event.start_time != post.current_start:
-            await self._end_posts(post.event_id)
-        elif now >= post.current_start - HOUR_BEFORE and await close_vote(
-            self.bot.db_pool, post.id
+        moved = event.start_time != post.current_start
+        if event.status != discord.EventStatus.scheduled or (
+            moved and event.start_time - now > DAY_BEFORE
         ):
+            await self._end_posts(post.event_id)
+            return
+
+        if moved:
+            post = await self._move_post(post, event, now)
+        closed = now >= event.start_time - HOUR_BEFORE and await close_vote(
+            self.bot.db_pool, post.id
+        )
+        if post.needs_edit:
+            await self._edit_post(post, event)
+        elif closed:
             await refresh_vote_message(self.bot, post.id)
+
+    async def _revive_post(self, event, now: datetime) -> None:
+        """Have the event's last post serve a start that was already reminded about."""
+        post = await last_post(self.bot.db_pool, event.id)
+        if post is not None:
+            await self._edit_post(await self._move_post(post, event, now), event)
+
+    async def _move_post(self, post: LivePost, event, now: datetime) -> LivePost:
+        start = event.start_time
+        await move_post(self.bot.db_pool, post.id, start, reopen=start - now > HOUR_BEFORE)
+        self.logger.info(f"Events | The reminder of event {event.id} moved to {start}")
+        return replace(post, current_start=start, needs_edit=True)
+
+    async def _edit_post(self, post: LivePost, event) -> None:
+        """Show the event's current start and vote on its post; a failure is tried again next run."""
+        try:
+            if post.message_id is None:
+                self.logger.warning(
+                    f"Events | The message of reminder {post.id} is unknown, not edited"
+                )
+            else:
+                try:
+                    await edit_reminder_message(
+                        self.bot, post.id, post.channel_id, post.message_id, reminder_embed(event)
+                    )
+                except discord.NotFound:
+                    self.logger.warning(f"Events | The message of reminder {post.id} is gone")
+            await mark_edited(self.bot.db_pool, post.id)
+        except Exception as e:
+            self.logger.exception(f"Events | Could not edit reminder {post.id}: {e}")
 
     async def _end_posts(self, event_id: int) -> None:
         for reminder_id in await end_posts(self.bot.db_pool, event_id):
@@ -189,7 +245,6 @@ class Events(commands.Cog):
             return
 
         members = await interested_members(event)
-        embed = reminder_embed(event)
         batches = list(
             zip(mention_batches(members), batched(members, MENTIONS_PER_MESSAGE), strict=True)
         )
@@ -206,6 +261,8 @@ class Events(commands.Cog):
         try:
             vote = await load_vote(self.bot.db_pool, reminder_id) if games else None
             view = vote_view(vote) if vote is not None else None
+            result = await self._vote_result(event, members) if kind == "hour" else None
+            embed = reminder_embed(event, result)
         except Exception:
             await release_reminder(self.bot.db_pool, reminder_id)
             raise
@@ -241,6 +298,20 @@ class Events(commands.Cog):
                     f"Events | {len(batch)} members of event {event.id} were not mentioned: {e}"
                 )
         self.logger.info(f"Events | Posted the {kind} reminder for event {event.id}")
+
+    async def _vote_result(self, event, members: list) -> str:
+        """The result of the vote on the post that serves the event's start."""
+        db_pool = self.bot.db_pool
+        post = await last_post(db_pool, event.id)
+        if post is None or post.current_start != event.start_time:
+            return result_text(None)
+        vote = await load_vote(db_pool, post.id)
+        game = winner(vote) if vote is not None else None
+        if game is None:
+            return result_text(vote)
+        linked = await linked_members(db_pool, [member.id for member in members])
+        owners = await game_owners(db_pool, game["bggid"], [row["id"] for row in linked.values()])
+        return result_text(vote, *owners)
 
     async def _redraw_if_closed(self, vote_id: int) -> None:
         """Disable the buttons of a vote that closed while its post was on its way to Discord."""

@@ -49,7 +49,7 @@ Each scheduled event gets two posts in the events channel: one 24 hours and one 
 starts. A post shows the event's name, its link and its start in each reader's own time zone, and
 mentions everyone who is interested. Bots are not mentioned. With more than 80 people, the other
 mentions follow in further messages. If nobody is interested, the reminder is posted without
-mentions.
+mentions. The 1-hour reminder also announces the [result of the game vote](#result).
 
 - **Timing:** the bot checks every 5 minutes, so a post can be up to 5 minutes late.
 - **Late reminders:** if the bot was down at the 24-hour mark, the 24-hour reminder is posted when
@@ -59,9 +59,30 @@ mentions.
   passed. They are posted at the next check.
 - **New events:** an event created less than 24 hours before its start gets only the 1-hour
   reminder.
-- **Moved events:** an event moved to another start time gets both reminders again for the new
-  time. The vote on the old 24-hour reminder closes, and the new one starts an empty vote.
 - **Started, ended and canceled events** get no reminders.
+
+### Moved events
+
+The bot notices a new start time at its next check. What happens to a 24-hour reminder that is
+already posted depends on how far away the new start is:
+
+- **At most 24 hours away:** the post stays, with its vote and ballots, and is edited to show the
+  new time. Nobody is mentioned again. The 1-hour reminder follows 1 hour before the new start. If
+  the event moves after its 1-hour reminder, to a start more than 1 hour away, the vote opens again
+  and a new 1-hour reminder announces the new result.
+- **More than 24 hours away:** the vote closes. The event gets both reminders again for the new
+  time, with an empty vote.
+- **Back to a start that was already reminded about:** there is no second reminder for the same
+  start. The last 24-hour reminder shows that start again, and its vote opens again if the start is
+  more than 1 hour away.
+
+If editing the post fails, the bot tries again at each check, unless the message was deleted.
+
+### Recurring events
+
+Each start of a recurring event gets its own reminders and an empty vote. A vote ends when the bot
+sees the event start. If the bot was down for a whole occurrence and the next one starts within 24
+hours, it cannot tell this from a moved event, so the old post and its vote go on.
 
 ### Game vote
 
@@ -73,10 +94,22 @@ is posted without a vote.
 - **Who can vote:** everyone who sees the post, interested or not. Each member has one vote, and
   clicking another game changes it. The bot answers each click privately.
 - **Closing:** the vote closes 1 hour before the start, and when the event starts, ends, is
-  canceled, deleted or moved. Its buttons are then disabled. The 1-hour mark and moved events are
-  noticed at the 5-minute check, the others at once.
+  canceled, deleted or moved to more than 24 hours away. Its buttons are then disabled. The 1-hour
+  mark and moved events are noticed at the 5-minute check, the others at once.
 - **Restarts:** votes are stored, and the buttons keep working after the bot restarts.
-- **Reminders turned off:** votes already posted go on and close as usual.
+- **Reminders turned off:** votes already posted go on, move with their event and close as usual,
+  but no result is posted.
+
+### Result
+
+The 1-hour reminder names the game with the most votes. On a tie, the game that comes first on the
+buttons wins, which is the order of `eventgames`.
+
+It also names who owns the winner: the owners who are interested in the event at that moment, or, if
+there are none, the other owners in the library, "not marked Interested". A long list is cut.
+
+If nobody voted, the reminder says so and names no winner. If the start had no vote, for example
+because the 24-hour reminder never went out, it says that no vote was held.
 
 ### Permissions
 
@@ -95,7 +128,9 @@ cases a reminder is lost.
 
 - **`guild_config.events_channel_id`** - The server's events channel; empty when reminders are off
 - **`event_reminders`** - One row per reminder: event, start time, `day` or `hour`, channel and
-  message. `current_start` is set on a 24-hour reminder until its event starts, moves or goes away
+  message. On a 24-hour reminder, `current_start` is the start it serves now, empty once it is over,
+  and `needs_edit` says that its message still has to be edited after a move. A `day` row without a
+  channel is a start covered by a reminder that moved to it
 - **`event_votes`** - One row per game vote, and when it closed
 - **`event_vote_games`** - The games offered in each vote, in order
 - **`event_vote_ballots`** - Each member's current choice in a vote, by Discord user id
