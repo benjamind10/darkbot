@@ -53,7 +53,7 @@ Reusable bot, DB pool, Redis, and aiohttp/aioresponses fixtures live in `tests/c
 | Music | `Music.py` | Playback via Wavelink/Lavalink (play, pause, skip, queue, etc.) |
 | Moderation | `Moderation.py` | Ban, kick, warn, purge, role management |
 | ModLog | `ModLog.py` | Modlog channel config, case viewing |
-| Events | `Events.py` | Guild event creation, RSVP tracking |
+| Events | `Events.py` | Lists Discord's scheduled events (`events`, `event`, `eventusers`, `nextevent`); `eventschannel` sets the channel where a 5-minute loop posts reminders 24 hours and 1 hour before each event, mentioning its Interested members (`utils/event_reminders.py`, `utils/event_picks.py`; sent ones in `event_reminders`) |
 | Information | `Information.py` | Bot stats, ping, uptime, help, whois |
 | Utility | `Utility.py` | Crypto, weather, translation, polls, reminders |
 | BoardGames | `BoardGames.py` | BoardGameGeek search and collection, member BGG links, daily library sync, library commands (`bgowners`, `bgplayable`, `eventgames`, `bgtrades`, `bgsimilar`; queries in `utils/library.py`), BGG's hot list (`bghot`), member play stats from the sync (`bgstats`) and recent plays live from BGG (`bgplays`), the BGG guild's members and who is linked (`bgguild`, `utils/bgg_guild.py`), the optional daily import of unlinked guild members' owned games (`BGG_GUILD_IMPORT_ENABLED`; `users.isimported` rows; `bgexclude`, `bgunlink` and removing a member hidden with `disableuser` keep a name out of it, stored in `bgg_import_exclusions`), game facts stored in `bgg_games` by the sync and shown by `bginfo` (`utils/game_facts.py`) |
@@ -82,7 +82,7 @@ See `bot/.env.example` for required environment variables, or `docs/configuratio
 Three SQL files must be applied to PostgreSQL:
 
 - `darkbot.sql` - Core bot tables, including `boardgames` (one row per member and game) and `bgg_games` (one row of BGG facts per game)
-- `events_schema.sql` - Events and RSVPs
+- `events_schema.sql` - `event_reminders` (one row per posted reminder); its `events` and `event_rsvps` tables are unused
 - `modlog_schema.sql` - Guild config, moderation logs, message cache
 
 Schema changes for an existing database ship as idempotent files in `migrations/`, applied by hand before restarting: `docker compose exec -T db psql -U postgres -d darkbot < migrations/<file>.sql`. `darkbot.sql` carries the same change for fresh installs.
@@ -117,6 +117,6 @@ See `docs/` for detailed guides:
 - `docs/deployment.md` - Docker deployment, monitoring, backups
 - `docs/music.md` - Music system and Lavalink setup
 - `docs/modlog.md` - Moderation logging system
-- `docs/events.md` - Events and RSVP system
+- `docs/events.md` - Event commands and reminders
 - `docs/boardgames.md` - Community board game library, BGG endpoints and data used
 - `docs/testing.md` - Testing guide

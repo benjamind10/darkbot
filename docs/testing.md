@@ -118,11 +118,16 @@ See [modlog.md](modlog.md) for setup, then test:
 See [events.md](events.md) for setup, then test:
 
 ```
-/createevent "Test Event" 12/31/2026 "8:00 PM" Test description
 /events
-/rsvp 1 going
-/cancelevent 1
+/nextevent
+/event <event id>
+/eventusers <event id>
+/eventschannel #events
 ```
+
+To see a reminder, create an event in Discord that starts in less than an hour and mark yourself
+Interested. The 1-hour reminder appears in the events channel within 5 minutes. Run
+`/eventschannel` without a channel afterwards to turn reminders off.
 
 ### Music Testing
 
@@ -152,8 +157,8 @@ SELECT * FROM guild_config;
 -- Check moderation logs
 SELECT * FROM moderation_logs LIMIT 5;
 
--- Check events
-SELECT * FROM events LIMIT 5;
+-- Check event reminders
+SELECT * FROM event_reminders ORDER BY id DESC LIMIT 5;
 ```
 
 ## Troubleshooting

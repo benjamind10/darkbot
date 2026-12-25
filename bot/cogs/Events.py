@@ -2,17 +2,62 @@
 Events Cog
 ==========
 
-Reads and displays Discord scheduled events from the guild.
+Reads and displays Discord scheduled events from the guild, and reminds each event's
+interested members in the server's events channel.
 Also handles Discord bot events like guild joins and removals.
 """
 
 from datetime import datetime
+from itertools import batched
+from time import monotonic
 
+import aiohttp
 import discord
 import pytz
-from discord.ext import commands
-
+from discord.ext import commands, tasks
 from utils.discord_context import defer_if_interaction, send_for_context
+from utils.event_picks import interested_members
+from utils.event_reminders import (
+    MENTIONS_PER_MESSAGE,
+    Kind,
+    claim_reminder,
+    due_reminder,
+    events_channels,
+    mention_batches,
+    release_reminder,
+    reminder_embed,
+    save_message,
+    sent_reminders,
+    set_events_channel,
+)
+
+REMINDER_PERMISSIONS = {
+    "view_channel": "View Channel",
+    "send_messages": "Send Messages",
+    "embed_links": "Embed Links",
+}
+
+# discord.py waits at least this long before it sends a request again.
+RESEND_DELAY_SECONDS = 1
+
+
+def _missing_permissions(channel, member) -> list[str]:
+    """The names of the permissions the member needs to post reminders there but lacks."""
+    permissions = channel.permissions_for(member)
+    return [label for name, label in REMINDER_PERMISSIONS.items() if not getattr(permissions, name)]
+
+
+def _surely_not_posted(error: Exception, seconds: float) -> bool:
+    """Whether a failed send left no message behind.
+
+    discord.py resends after a server error or a reset connection, and the earlier attempt may
+    have been posted. Only an error faster than its first resend answers the only attempt.
+    """
+    if seconds >= RESEND_DELAY_SECONDS:
+        return False
+    if isinstance(error, discord.HTTPException):
+        return 400 <= error.status < 500
+    return isinstance(error, aiohttp.ClientConnectorError)
 
 
 class Events(commands.Cog):
@@ -22,6 +67,113 @@ class Events(commands.Cog):
         self.bot = bot
         self.logger = bot.logger
         self.redis = bot.redis_manager
+
+    async def cog_load(self):
+        self.event_reminder_loop.start()
+
+    async def cog_unload(self):
+        self.event_reminder_loop.cancel()
+
+    # ==================== Event Reminders ====================
+
+    @tasks.loop(minutes=5)
+    async def event_reminder_loop(self):
+        """Post every reminder that is due and not yet sent."""
+        try:
+            channels = await events_channels(self.bot.db_pool)
+        except Exception as e:
+            self.logger.exception(f"Events | Could not read the events channels: {e}")
+            return
+
+        for guild_id, channel_id in channels.items():
+            guild = self.bot.get_guild(guild_id)
+            if guild is None:
+                continue
+            try:
+                await self._remind_guild(guild, channel_id)
+            except Exception as e:
+                self.logger.exception(f"Events | Reminders failed for guild {guild_id}: {e}")
+
+    @event_reminder_loop.before_loop
+    async def _before_event_reminder_loop(self):
+        await self.bot.wait_until_ready()
+
+    async def _remind_guild(self, guild, channel_id: int) -> None:
+        events = [
+            event
+            for event in await guild.fetch_scheduled_events(with_counts=False)
+            if event.status == discord.EventStatus.scheduled
+        ]
+        if not events:
+            return
+
+        sent = await sent_reminders(self.bot.db_pool, [event.id for event in events])
+        for event in events:
+            created = discord.utils.snowflake_time(event.id)
+            kind = due_reminder(discord.utils.utcnow(), event.start_time, created)
+            if kind is None or (event.id, event.start_time, kind) in sent:
+                continue
+            try:
+                await self._remind_event(guild, event, kind, channel_id)
+            except Exception as e:
+                self.logger.exception(f"Events | Reminder failed for event {event.id}: {e}")
+
+    async def _remind_event(self, guild, event, kind: Kind, channel_id: int) -> None:
+        channel = guild.get_channel(channel_id)
+        if channel is None:
+            self.logger.warning(
+                f"Events | Events channel {channel_id} not found | Guild: {guild.id}"
+            )
+            return
+        missing = _missing_permissions(channel, guild.me)
+        if missing:
+            self.logger.warning(
+                f"Events | Cannot post reminders in channel {channel_id}, "
+                f"missing {', '.join(missing)} | Guild: {guild.id}"
+            )
+            return
+
+        members = await interested_members(event)
+        embed = reminder_embed(event)
+        batches = list(
+            zip(mention_batches(members), batched(members, MENTIONS_PER_MESSAGE), strict=True)
+        )
+        first_text, first_members = batches[0] if batches else (None, ())
+
+        reminder_id = await claim_reminder(self.bot.db_pool, event, kind, channel_id)
+        if reminder_id is None:
+            return
+
+        sent_at = monotonic()
+        try:
+            message = await channel.send(
+                first_text, embed=embed, allowed_mentions=self._only(first_members)
+            )
+        except Exception as e:
+            if _surely_not_posted(e, monotonic() - sent_at):
+                await release_reminder(self.bot.db_pool, reminder_id)
+            raise
+
+        try:
+            await save_message(self.bot.db_pool, reminder_id, message.id)
+        except Exception as e:
+            self.logger.exception(
+                f"Events | Could not save the reminder message of event {event.id}: {e}"
+            )
+
+        for text, batch in batches[1:]:
+            try:
+                await channel.send(text, allowed_mentions=self._only(batch))
+            except Exception as e:
+                self.logger.exception(
+                    f"Events | {len(batch)} members of event {event.id} were not mentioned: {e}"
+                )
+        self.logger.info(f"Events | Posted the {kind} reminder for event {event.id}")
+
+    @staticmethod
+    def _only(members) -> discord.AllowedMentions:
+        """Let a message ping these members and nobody else."""
+        return discord.AllowedMentions(everyone=False, roles=False, users=list(members))
 
     # ==================== Discord Bot Events ====================
 
@@ -383,6 +535,60 @@ class Events(commands.Cog):
         except Exception as e:
             self.logger.error(f"Events | Error getting next event: {e}")
             await send_for_context(ctx, "❌ Error retrieving next event.")
+
+    @commands.hybrid_command(name="eventschannel", ignore_extra=False)
+    @commands.guild_only()
+    @commands.has_permissions(administrator=True)
+    async def events_channel(self, ctx, channel: discord.TextChannel | None = None):
+        """
+        Set the channel for event reminders, or turn them off.
+
+        Args:
+            channel: The channel to post reminders in; leave it out to turn them off
+        """
+        await defer_if_interaction(ctx)
+
+        if channel is not None:
+            missing = _missing_permissions(channel, ctx.guild.me)
+            if missing:
+                await send_for_context(
+                    ctx,
+                    f"❌ I can't post reminders in {channel.mention}. "
+                    f"Missing permissions: {', '.join(missing)}.",
+                )
+                return
+
+        try:
+            await set_events_channel(
+                self.bot.db_pool, ctx.guild.id, channel.id if channel is not None else None
+            )
+        except Exception as e:
+            self.logger.exception(f"Events | Error saving the events channel: {e}")
+            await send_for_context(
+                ctx, "❌ Failed to save the events channel. Check database connection."
+            )
+            return
+
+        if channel is None:
+            embed = discord.Embed(
+                title="✅ Event Reminders Off",
+                description="Event reminders will no longer be posted in this server.",
+                color=discord.Color.gold(),
+            )
+        else:
+            embed = discord.Embed(
+                title="✅ Events Channel Set",
+                description=(
+                    f"Reminders will be posted in {channel.mention} 24 hours and 1 hour before "
+                    "each event, mentioning its interested members."
+                ),
+                color=discord.Color.green(),
+            )
+        await send_for_context(ctx, embed=embed)
+        self.logger.info(
+            f"Events | Events channel set to {channel.id if channel is not None else None} "
+            f"| Guild: {ctx.guild.id}"
+        )
 
 
 async def setup(bot):

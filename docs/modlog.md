@@ -66,7 +66,7 @@ docker-compose exec db psql -U postgres -d darkbot < modlog_schema.sql
 
 ### Tables
 
-- **`guild_config`** - Per-guild settings (modlog channel, prefix, future: welcome channel, auto-role)
+- **`guild_config`** - Per-guild settings (modlog channel, [events channel](events.md), prefix, future: welcome channel, auto-role)
 - **`moderation_logs`** - Case-based audit trail (action type, moderator, target, reason)
 - **`message_cache`** - Deleted/edited message storage (for future snipe commands)
 
