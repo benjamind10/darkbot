@@ -13,6 +13,8 @@ from discord.ext import commands
 from utils.bgg_guild import (
     ALLOW_BGG_NAME_SQL,
     EXCLUDE_BGG_NAME_SQL,
+    EXCLUDE_HIDDEN_EXCEPT_SQL,
+    EXCLUDE_HIDDEN_MEMBER_SQL,
     EXCLUDED_BGG_NAMES_SQL,
     IMPORT_MEMBER_SQL,
     LINKED_BGG_NAMES_SQL,
@@ -775,8 +777,10 @@ async def test_removals_delete_games_before_rows_in_one_transaction(mock_db_pool
 
     calls = [call.args for call in mock_db_pool.cursor.execute.await_args_list]
     assert calls == [
+        (EXCLUDE_HIDDEN_EXCEPT_SQL, (["ann", "zed"],)),
         (REMOVE_IMPORTED_EXCEPT_SQL[0], (["ann", "zed"],)),
         (REMOVE_IMPORTED_EXCEPT_SQL[1], (["ann", "zed"],)),
+        (EXCLUDE_HIDDEN_MEMBER_SQL, ("Ann",)),
         (TAKE_OVER_IMPORTED_SQL[0], ("Ann",)),
         (TAKE_OVER_IMPORTED_SQL[1], ("Ann",)),
     ]
@@ -797,6 +801,12 @@ async def test_removals_count_members_and_games(mock_db_pool):
 @pytest.mark.parametrize("sql", [*REMOVE_IMPORTED_EXCEPT_SQL, *TAKE_OVER_IMPORTED_SQL])
 def test_every_removal_is_limited_to_imported_rows(sql):
     assert "WHERE isimported AND" in sql
+
+
+@pytest.mark.parametrize("sql", [EXCLUDE_HIDDEN_EXCEPT_SQL, EXCLUDE_HIDDEN_MEMBER_SQL])
+def test_a_removal_excludes_only_hidden_imported_members(sql):
+    assert "INSERT INTO bgg_import_exclusions" in sql
+    assert "WHERE isimported AND isenabled = FALSE AND" in sql
 
 
 def test_import_leaves_the_enabled_state_alone():
@@ -931,7 +941,7 @@ async def test_every_write_of_the_import_holds_the_write_lock(
     await run_import(write_lock=lock)
 
     assert library.deleted() == ["Ann", "Bob"] and list(library.stored) == ["Zed"]
-    assert held == [True] * 7
+    assert held == [True] * 10
 
 
 @pytest.mark.asyncio

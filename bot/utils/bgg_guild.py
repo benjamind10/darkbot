@@ -48,6 +48,20 @@ WHERE userid IN (
 """,
     "DELETE FROM users WHERE isimported AND NOT (lower(bgguser) = ANY (%s::text[]));",
 )
+# These run before a removal, with its parameter: a member hidden with disableuser would come back
+# enabled if a later sync imported them again.
+EXCLUDE_HIDDEN_EXCEPT_SQL = """
+INSERT INTO bgg_import_exclusions (bgguser)
+SELECT lower(bgguser) FROM users
+WHERE isimported AND isenabled = FALSE AND NOT (lower(bgguser) = ANY (%s::text[]))
+ON CONFLICT DO NOTHING;
+"""
+EXCLUDE_HIDDEN_MEMBER_SQL = """
+INSERT INTO bgg_import_exclusions (bgguser)
+SELECT lower(bgguser) FROM users
+WHERE isimported AND isenabled = FALSE AND lower(bgguser) = lower(%s)
+ON CONFLICT DO NOTHING;
+"""
 
 EXCLUDE_BGG_NAME_SQL = """
 INSERT INTO bgg_import_exclusions (bgguser) VALUES (lower(%s)) ON CONFLICT DO NOTHING;
@@ -175,11 +189,17 @@ def owned_only(games: list[dict]) -> list[dict]:
     return [{**game, **cleared} for game in games if game["own"]]
 
 
-async def _remove(db_pool, statements: tuple[str, str], param) -> tuple[int, int]:
-    """Run the games and users deletes in one transaction; returns the rows each deleted."""
+async def _remove(
+    db_pool, exclude_hidden: str, statements: tuple[str, str], param
+) -> tuple[int, int]:
+    """Exclude hidden members, then delete games and users, in one transaction.
+
+    Returns the rows each delete removed.
+    """
     delete_games, delete_users = statements
     async with db_pool.connection() as conn:
         async with conn.cursor() as cursor:
+            await cursor.execute(exclude_hidden, (param,))
             await cursor.execute(delete_games, (param,))
             games = cursor.rowcount
             await cursor.execute(delete_users, (param,))
@@ -187,16 +207,27 @@ async def _remove(db_pool, statements: tuple[str, str], param) -> tuple[int, int
 
 
 async def remove_imported_except(db_pool, logger, keep: list[str]) -> int:
-    """Delete every imported member whose BGG name is not in ``keep``; returns members removed."""
-    _, members = await _remove(db_pool, REMOVE_IMPORTED_EXCEPT_SQL, [name.lower() for name in keep])
+    """Delete every imported member whose BGG name is not in ``keep``; returns members removed.
+
+    Those hidden with disableuser are excluded from later imports.
+    """
+    _, members = await _remove(
+        db_pool,
+        EXCLUDE_HIDDEN_EXCEPT_SQL,
+        REMOVE_IMPORTED_EXCEPT_SQL,
+        [name.lower() for name in keep],
+    )
     if members:
         logger.info("Removed %s imported BGG guild members", members)
     return members
 
 
 async def remove_imported_member(db_pool, logger, bgguser: str) -> int:
-    """Delete one imported member; returns the number of their games deleted."""
-    games, _ = await _remove(db_pool, TAKE_OVER_IMPORTED_SQL, bgguser)
+    """Delete one imported member; returns the number of their games deleted.
+
+    A member hidden with disableuser is excluded from later imports.
+    """
+    games, _ = await _remove(db_pool, EXCLUDE_HIDDEN_MEMBER_SQL, TAKE_OVER_IMPORTED_SQL, bgguser)
     if games:
         logger.info("Removed the imported BGG guild member %s and %s games", bgguser, games)
     return games

@@ -79,7 +79,8 @@ create table bgg_games
 alter table bgg_games
     owner to postgres;
 
--- BGG names the guild import skips, in lower case: added by bgexclude and bgunlink.
+-- BGG names the guild import skips, in lower case: added by bgexclude, bgunlink and the
+-- removal of an imported member hidden with disableuser.
 create table bgg_import_exclusions
 (
     bgguser    varchar   primary key,

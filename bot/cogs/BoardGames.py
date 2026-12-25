@@ -75,7 +75,9 @@ class BoardGames(commands.Cog):
                 self.bot.logger.info("Daily BGG library sync completed: %s", summary)
                 await self._refresh_facts()
         except bg_utils.BGGAuthError as e:
-            self.bot.logger.error("Daily BGG library sync aborted, no users were changed: %s", e)
+            self.bot.logger.error(
+                "Daily BGG library sync aborted, no linked members were changed: %s", e
+            )
         except Exception as e:
             self.bot.logger.exception("Daily BGG library sync failed: %s", e)
 
@@ -94,7 +96,8 @@ class BoardGames(commands.Cog):
         """Sync every linked member's collection, then import the BGG guild's other members.
 
         Returns the linked members' summary with the import's result under ``guild``: None when the
-        import is off, had no complete roster, or raised, which also sets ``guild_error``. The
+        import is off, had no complete roster, or raised, which also sets ``guild_error``. When BGG
+        refuses every linked member, the import still runs before the BGGAuthError is raised. The
         caller holds ``_sync_lock``.
         """
         guild_id = self._import_guild_id()
@@ -106,14 +109,23 @@ class BoardGames(commands.Cog):
             except Exception as e:
                 self.bot.logger.exception("Removing the imported guild members failed: %s", e)
 
-        summary: dict[str, Any] = await bg_utils.process_bgg_users(
-            self.bot.db_pool,
-            self.bot.http_session,
-            self.bot.logger,
-            cookie_value=self.bot.config.services.bgg_cookie,
-            api_token=self._bgg_api_token(),
-            write_lock=self._library_write_lock,
-        )
+        refused = None
+        summary: dict[str, Any] = {"synced": 0}
+        try:
+            summary = await bg_utils.process_bgg_users(
+                self.bot.db_pool,
+                self.bot.http_session,
+                self.bot.logger,
+                cookie_value=self.bot.config.services.bgg_cookie,
+                api_token=self._bgg_api_token(),
+                write_lock=self._library_write_lock,
+            )
+        except bg_utils.BGGAuthError as e:
+            if guild_id is None:
+                raise
+            # The token may be fine and every linked collection private. With a bad token the
+            # import gets no roster and changes nothing.
+            refused = e
         summary = {**summary, "guild": None}
         if guild_id is not None:
             try:
@@ -129,6 +141,9 @@ class BoardGames(commands.Cog):
             except Exception as e:
                 self.bot.logger.exception("BGG guild import failed: %s", e)
                 summary["guild_error"] = True
+        if refused is not None:
+            self.bot.logger.info("Guild import after the refused sync: %s", summary["guild"])
+            raise refused
         return summary
 
     def _guild_import_text(self, summary: dict[str, Any]) -> str:
@@ -1419,7 +1434,7 @@ class BoardGames(commands.Cog):
                 self.bot.logger.info("Manual BGG update completed: %s", summary)
                 await self._refresh_facts()
         except bg_utils.BGGAuthError as e:
-            await send_for_context(ctx, f"BGG update aborted, no users were changed: {e}")
+            await send_for_context(ctx, f"BGG update aborted, no linked members were changed: {e}")
             self.bot.logger.error("Manual BGG update aborted: %s", e)
         except Exception as e:
             await send_for_context(ctx, f"Failed to update BGG collections: {str(e)}")

@@ -660,6 +660,22 @@ async def test_a_rejected_token_does_not_keep_imported_members(bot, steps):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("import_fails", [False, True])
+async def test_import_still_runs_when_bgg_refuses_every_linked_member(bot, steps, import_fails):
+    steps.linked.side_effect = BGGAuthError("BGG accepted no request")
+    if import_fails:
+        steps.guild.side_effect = RuntimeError("import broke")
+    cog = _cog(bot, **IMPORT_ON)
+
+    with pytest.raises(BGGAuthError, match="BGG accepted no request"):
+        await cog._run_library_sync()
+
+    steps.guild.assert_awaited_once()
+    assert steps.guild.await_args.args[-1] is False
+    steps.remove.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_a_failed_removal_does_not_stop_the_sync(bot, steps, caplog):
     steps.remove.side_effect = RuntimeError("no isimported column")
     cog = _cog(bot)

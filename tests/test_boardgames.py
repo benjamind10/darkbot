@@ -1109,7 +1109,7 @@ async def test_manual_bgg_update_reports_abort_and_changes_nothing(bot, monkeypa
 
     await cog.manual_bgg_update.callback(cog, ctx)
 
-    assert "aborted, no users were changed" in send.await_args.args[1]
+    assert "aborted, no linked members were changed" in send.await_args.args[1]
     refresh.assert_not_awaited()
 
 

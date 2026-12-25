@@ -147,19 +147,24 @@ An imported member's games are deleted when:
 
 - the bot owner runs `bgexclude` with that BGG name
 - the member runs `bglink` with that BGG name; they are then stored again as a linked member's
-- a sync finds that they left the guild, own no games any more, or made their collection private
+- a sync finds that they left the guild, made their collection private, or list games on BGG but own
+  none of them; a completely empty collection deletes nothing, in case BGG answered wrongly
 - a sync runs with the import off, or without a valid `BGG_GUILD_ID`
 
 A guild member who does not want to be listed asks the bot owner to run `bgexclude` with their BGG
 name. That deletes their imported games at once, and later syncs skip the name. `bgunlink` excludes
-the member's BGG name in the same way, even while the import is off.
+the member's BGG name in the same way, even while the import is off. It covers only the name linked
+at that moment: someone who linked one guild name and later switched to another asks for
+`bgexclude` for the old name too.
 
 An excluded person can still run `bglink`, and is then listed like any linked member. Linking does not
 lift the exclusion, so they stay out of the import if they unlink later. Only
 `bgexclude <bgg_username> undo` lifts it.
 
-`disableuser` hides an imported member, and later syncs keep them hidden. `listusers`
-does not show the id it needs, so it has to be read from the `users` table.
+`disableuser` hides an imported member, and later syncs keep them hidden. When a sync deletes the entry
+of a hidden member, it also excludes their BGG name, so they are not imported again until
+`bgexclude <bgg_username> undo`. `listusers` does not show the id `disableuser` needs, so it has to be
+read from the `users` table.
 
 ## BGG endpoints DarkBot uses
 
@@ -196,7 +201,8 @@ For each imported guild member (`users` table): their BGG username, which is als
 a mark that says they were imported, and whether they are enabled. There is no Discord user id.
 
 For each name kept out of the import (`bgg_import_exclusions` table): the BGG username in lower case,
-and when it was excluded. `bgexclude` and `bgunlink` add it, and it stays until
+and when it was excluded. `bgexclude`, `bgunlink` and the deletion of a hidden member's entry add it,
+and it stays until
 `bgexclude <bgg_username> undo`.
 
 For each game in a linked member's collection (`boardgames` table): the BGG id, the name, the
@@ -232,10 +238,11 @@ each game, and deletes stored games that are no longer in that member's collecti
 collection deletes nothing, in case BGG answered wrongly; `bgunlink` clears it. A collection
 BGG refuses as private is marked private and skipped by later syncs until the member runs
 `bglink` again. If BGG rejects
-the bot's own token, the sync stops without changing any member. `manualbggupdate` runs the same
+the bot's own token, the sync stops without changing any linked member. `manualbggupdate` runs the same
 sync on demand.
 
-With the guild import on, the sync then reads the guild's member list from `guild`. When BGG does not
+With the guild import on, the sync then reads the guild's member list from `guild`, even when BGG
+refused every linked member's collection. When BGG does not
 answer or lists fewer members than it reports, the import changes nothing. Otherwise it removes the
 imported members who left the guild, or are linked or excluded by now, and fetches the `collection` of
 every member who is neither linked nor excluded, with the same pauses and retries. A disabled linked member, or one whose collection
