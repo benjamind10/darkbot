@@ -70,6 +70,9 @@ already posted depends on how far away the new start is:
   new time. Nobody is mentioned again. The 1-hour reminder follows 1 hour before the new start. If
   the event moves after its 1-hour reminder, to a start more than 1 hour away, the vote opens again
   and a new 1-hour reminder announces the new result.
+- **Moved again in the last hour:** each new start gets its own 1-hour reminder, which mentions
+  everyone interested again. Moving an event by a few minutes shortly before it starts therefore
+  pings them once more, and the earlier 1-hour reminder keeps showing the old time.
 - **More than 24 hours away:** the vote closes. The event gets both reminders again for the new
   time, with an empty vote.
 - **Back to a start that was already reminded about:** there is no second reminder for the same
@@ -81,8 +84,9 @@ If editing the post fails, the bot tries again at each check, unless the message
 ### Recurring events
 
 Each start of a recurring event gets its own reminders and an empty vote. A vote ends when the bot
-sees the event start. If the bot was down for a whole occurrence and the next one starts within 24
-hours, it cannot tell this from a moved event, so the old post and its vote go on.
+sees the event start. If it never sees that, because it was down or nobody started the event, and
+the next occurrence starts within 24 hours, it cannot tell this from a moved event, so the old post
+and its vote go on.
 
 ### Game vote
 
@@ -95,7 +99,8 @@ is posted without a vote.
   clicking another game changes it. The bot answers each click privately.
 - **Closing:** the vote closes 1 hour before the start, and when the event starts, ends, is
   canceled, deleted or moved to more than 24 hours away. Its buttons are then disabled. The 1-hour
-  mark and moved events are noticed at the 5-minute check, the others at once.
+  mark and moved events are noticed at the 5-minute check, the others at once. If Discord does not
+  let the bot read the event, the vote closes 1 hour before the last start the bot knew.
 - **Restarts:** votes are stored, and the buttons keep working after the bot restarts.
 - **Reminders turned off:** votes already posted go on, move with their event and close as usual,
   but no result is posted.
@@ -106,10 +111,13 @@ The 1-hour reminder names the game with the most votes. On a tie, the game that 
 buttons wins, which is the order of `eventgames`.
 
 It also names who owns the winner: the owners who are interested in the event at that moment, or, if
-there are none, the other owners in the library, "not marked Interested". A long list is cut.
+there are none, the other owners in the library, "not marked Interested". Owners imported from the
+BGG guild have "no linked Discord account", so the bot cannot tell whether they are interested. A
+long list is cut.
 
 If nobody voted, the reminder says so and names no winner. If the start had no vote, for example
-because the 24-hour reminder never went out, it says that no vote was held.
+because the 24-hour reminder never went out, it says that no vote was held. It says the same when
+nobody voted and the bot does not know whether the 24-hour reminder was posted.
 
 ### Permissions
 
