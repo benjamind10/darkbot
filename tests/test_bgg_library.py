@@ -397,14 +397,16 @@ async def test_eventgames_head_count_excludes_bots_and_names_unlinked(bot, send,
             }
         ]
     )
-    monkeypatch.setattr("bot.cogs.BoardGames.linked_members", linked_mock)
-    monkeypatch.setattr("bot.cogs.BoardGames.find_event_games", games_mock)
+    monkeypatch.setattr("utils.event_picks.linked_members", linked_mock)
+    monkeypatch.setattr("utils.event_picks.find_event_games", games_mock)
     cog = _cog(bot)
 
     await cog.event_games.callback(cog, _ctx(_guild(event)), "123")
 
     assert linked_mock.await_args.args[1] == [1, 2, 3, 4, 6]
-    games_mock.assert_awaited_once_with(bot.db_pool, [101, 102, 103, 104], 5, filters=PickFilters())
+    games_mock.assert_awaited_once_with(
+        bot.db_pool, [101, 102, 103, 104], 5, limit=25, filters=PickFilters()
+    )
     text = _sent_text(send)
     assert "5 interested" in text
     assert "Catan" in text and "Linked1" in text
@@ -418,14 +420,14 @@ async def test_eventgames_counts_all_interested_users(bot, send, monkeypatch):
     event = _Event([_user(i, f"U{i}") for i in range(1, 251)])
     linked_mock = AsyncMock(return_value={1: {"id": 9, "name": "U1", "bgguser": "u1"}})
     games_mock = AsyncMock(return_value=[])
-    monkeypatch.setattr("bot.cogs.BoardGames.linked_members", linked_mock)
-    monkeypatch.setattr("bot.cogs.BoardGames.find_event_games", games_mock)
+    monkeypatch.setattr("utils.event_picks.linked_members", linked_mock)
+    monkeypatch.setattr("utils.event_picks.find_event_games", games_mock)
     cog = _cog(bot)
 
     await cog.event_games.callback(cog, _ctx(_guild(event)), "123")
 
     assert linked_mock.await_args.args[1] == list(range(1, 251))
-    games_mock.assert_awaited_once_with(bot.db_pool, [9], 250, filters=PickFilters())
+    games_mock.assert_awaited_once_with(bot.db_pool, [9], 250, limit=25, filters=PickFilters())
     assert "250 interested" in _sent_text(send)
 
 
@@ -465,8 +467,8 @@ async def test_eventgames_nobody_interested(bot, send):
 async def test_eventgames_interested_but_none_linked(bot, send, monkeypatch):
     event = _Event([_user(1, "Ann"), _user(2, "Ben")])
     games_mock = AsyncMock()
-    monkeypatch.setattr("bot.cogs.BoardGames.linked_members", AsyncMock(return_value={}))
-    monkeypatch.setattr("bot.cogs.BoardGames.find_event_games", games_mock)
+    monkeypatch.setattr("utils.event_picks.linked_members", AsyncMock(return_value={}))
+    monkeypatch.setattr("utils.event_picks.find_event_games", games_mock)
     cog = _cog(bot)
 
     await cog.event_games.callback(cog, _ctx(_guild(event)), "123")
@@ -554,8 +556,8 @@ async def test_eventgames_busy_event_fits_one_message(bot, send, monkeypatch):
         }
         for i in range(25)
     ]
-    monkeypatch.setattr("bot.cogs.BoardGames.linked_members", AsyncMock(return_value=linked))
-    monkeypatch.setattr("bot.cogs.BoardGames.find_event_games", AsyncMock(return_value=games))
+    monkeypatch.setattr("utils.event_picks.linked_members", AsyncMock(return_value=linked))
+    monkeypatch.setattr("utils.event_picks.find_event_games", AsyncMock(return_value=games))
     cog = _cog(bot)
 
     await cog.event_games.callback(cog, _ctx(_guild(_Event(users))), "123")

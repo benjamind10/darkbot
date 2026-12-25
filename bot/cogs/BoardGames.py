@@ -23,11 +23,10 @@ from utils.bgg_guild import (
 )
 from utils.bgg_search import find_bgg_games
 from utils.discord_context import defer_if_interaction, send_for_context
-from utils.event_picks import interested_members
+from utils.event_picks import fitting_games, interested_members
 from utils.game_facts import refresh_game_facts, stored_game_facts
 from utils.library import (
     PickFilters,
-    find_event_games,
     find_owners,
     find_playable,
     find_similar,
@@ -930,15 +929,7 @@ class BoardGames(commands.Cog):
 
         head_count = len(members)
         try:
-            linked = await linked_members(self.bot.db_pool, [m.id for m in members])
-            games = []
-            if linked:
-                games = await find_event_games(
-                    self.bot.db_pool,
-                    [row["id"] for row in linked.values()],
-                    head_count,
-                    filters=filters,
-                )
+            linked, games = await fitting_games(self.bot.db_pool, members, filters=filters)
         except Exception as e:
             self.bot.logger.exception(f"Error finding games for event {event_id}: {e}")
             await send_for_context(ctx, self.LIBRARY_ERROR_MESSAGE)

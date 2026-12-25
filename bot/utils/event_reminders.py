@@ -1,5 +1,8 @@
 """Reminders before a scheduled event: when one is due, what it says, and which were sent."""
 
+from collections import defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from itertools import batched
 from typing import Literal
@@ -30,13 +33,53 @@ SENT_REMINDERS_SQL = """
 SELECT event_id, start_time, kind FROM event_reminders WHERE event_id = ANY(%s::bigint[]);
 """
 
-# Parameters: (guild id, Discord event id, start time, kind, channel id). No row: already claimed.
+# Parameters: (guild id, Discord event id, start time, kind, channel id, current start or NULL).
+# No row: already claimed.
 CLAIM_REMINDER_SQL = """
-INSERT INTO event_reminders (guild_id, event_id, start_time, kind, channel_id)
-VALUES (%s, %s, %s, %s, %s)
+INSERT INTO event_reminders (guild_id, event_id, start_time, kind, channel_id, current_start)
+VALUES (%s, %s, %s, %s, %s, %s)
 ON CONFLICT (event_id, start_time, kind) DO NOTHING
 RETURNING id;
 """
+
+# Parameters: (reminder id, BGG id, name, position).
+ADD_VOTE_GAME_SQL = """
+INSERT INTO event_vote_games (reminder_id, bggid, name, position) VALUES (%s, %s, %s, %s);
+"""
+
+LIVE_POSTS_SQL = """
+SELECT id, guild_id, event_id, current_start, channel_id, message_id
+FROM event_reminders
+WHERE kind = 'day' AND current_start IS NOT NULL
+ORDER BY id;
+"""
+
+# Parameters: (Discord event id). Rows: (id) of each post ended.
+END_POSTS_SQL = """
+WITH ended AS (
+    UPDATE event_reminders SET current_start = NULL
+    WHERE event_id = %s AND kind = 'day' AND current_start IS NOT NULL
+    RETURNING id
+),
+closed AS (
+    UPDATE event_votes v SET closed_at = CURRENT_TIMESTAMP
+    FROM ended
+    WHERE v.reminder_id = ended.id AND v.closed_at IS NULL
+)
+SELECT id FROM ended ORDER BY id;
+"""
+
+
+@dataclass(frozen=True)
+class LivePost:
+    """A 24-hour reminder whose event has not started, moved or gone away."""
+
+    id: int
+    guild_id: int
+    event_id: int
+    current_start: datetime
+    channel_id: int
+    message_id: int | None
 
 
 def due_reminder(now: datetime, start: datetime, created: datetime) -> Kind | None:
@@ -74,20 +117,60 @@ async def sent_reminders(db_pool, event_ids: list[int]) -> set[tuple[int, dateti
             return {(event_id, start, kind) for event_id, start, kind in await cursor.fetchall()}
 
 
-async def claim_reminder(db_pool, event, kind: Kind, channel_id: int) -> int | None:
-    """Record a reminder before it is posted and return its id; None when already recorded."""
+async def claim_reminder(
+    db_pool, event, kind: Kind, channel_id: int, games: Sequence[dict] = ()
+) -> int | None:
+    """Record a reminder before it is posted and return its id; None when already recorded.
+
+    With games, an open vote on them is stored along with it.
+    """
+    current_start = event.start_time if kind == "day" else None
     async with db_pool.connection() as conn:
         async with conn.cursor() as cursor:
             await cursor.execute(
                 CLAIM_REMINDER_SQL,
-                (event.guild_id, event.id, event.start_time, kind, channel_id),
+                (event.guild_id, event.id, event.start_time, kind, channel_id, current_start),
             )
             row = await cursor.fetchone()
-            return row[0] if row else None
+            if row is None:
+                return None
+            reminder_id = row[0]
+            if games:
+                await cursor.execute(
+                    "INSERT INTO event_votes (reminder_id) VALUES (%s)", (reminder_id,)
+                )
+                await cursor.executemany(
+                    ADD_VOTE_GAME_SQL,
+                    [
+                        (reminder_id, game["bggid"], game["name"], position)
+                        for position, game in enumerate(games, start=1)
+                    ],
+                )
+            return reminder_id
+
+
+async def live_posts(db_pool) -> dict[int, list[LivePost]]:
+    """Every 24-hour reminder that is not over yet, keyed by guild id."""
+    async with db_pool.connection() as conn:
+        async with conn.cursor() as cursor:
+            await cursor.execute(LIVE_POSTS_SQL)
+            posts = defaultdict(list)
+            for row in await cursor.fetchall():
+                post = LivePost(*row)
+                posts[post.guild_id].append(post)
+            return dict(posts)
+
+
+async def end_posts(db_pool, event_id: int) -> list[int]:
+    """End an event's 24-hour reminders, close their votes, and return the reminders' ids."""
+    async with db_pool.connection() as conn:
+        async with conn.cursor() as cursor:
+            await cursor.execute(END_POSTS_SQL, (event_id,))
+            return [row[0] for row in await cursor.fetchall()]
 
 
 async def release_reminder(db_pool, reminder_id: int) -> None:
-    """Remove the record of a reminder that was not posted, so that the next run retries it."""
+    """Remove the record and vote of a reminder that was not posted; the next run retries it."""
     async with db_pool.connection() as conn:
         async with conn.cursor() as cursor:
             await cursor.execute("DELETE FROM event_reminders WHERE id = %s", (reminder_id,))

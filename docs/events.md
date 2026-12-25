@@ -1,8 +1,8 @@
 # Events System
 
 The Events cog shows the server's Discord scheduled events and reminds the people who are
-interested in them. Create, edit and cancel events in Discord itself, and use Discord's
-**Interested** button to sign up. The bot only reads events.
+interested in them, with a vote on what to play. Create, edit and cancel events in Discord itself,
+and use Discord's **Interested** button to sign up. The bot only reads events.
 
 ## Setup
 
@@ -60,8 +60,23 @@ mentions.
 - **New events:** an event created less than 24 hours before its start gets only the 1-hour
   reminder.
 - **Moved events:** an event moved to another start time gets both reminders again for the new
-  time.
+  time. The vote on the old 24-hour reminder closes, and the new one starts an empty vote.
 - **Started, ended and canceled events** get no reminders.
+
+### Game vote
+
+The 24-hour reminder has a button for each of up to 5 games, with its number of votes. They are the
+first 5 games that [`eventgames`](boardgames.md) lists without filters for the people interested at
+that moment. If no game fits, or nobody interested has linked a BoardGameGeek account, the reminder
+is posted without a vote.
+
+- **Who can vote:** everyone who sees the post, interested or not. Each member has one vote, and
+  clicking another game changes it. The bot answers each click privately.
+- **Closing:** the vote closes 1 hour before the start, and when the event starts, ends, is
+  canceled, deleted or moved. Its buttons are then disabled. The 1-hour mark and moved events are
+  noticed at the 5-minute check, the others at once.
+- **Restarts:** votes are stored, and the buttons keep working after the bot restarts.
+- **Reminders turned off:** votes already posted go on and close as usual.
 
 ### Permissions
 
@@ -80,7 +95,10 @@ cases a reminder is lost.
 
 - **`guild_config.events_channel_id`** - The server's events channel; empty when reminders are off
 - **`event_reminders`** - One row per reminder: event, start time, `day` or `hour`, channel and
-  message
+  message. `current_start` is set on a 24-hour reminder until its event starts, moves or goes away
+- **`event_votes`** - One row per game vote, and when it closed
+- **`event_vote_games`** - The games offered in each vote, in order
+- **`event_vote_ballots`** - Each member's current choice in a vote, by Discord user id
 
 Schema files: `modlog_schema.sql` and `events_schema.sql`. The `events` and `event_rsvps` tables in
 `events_schema.sql` are not used by the bot.
