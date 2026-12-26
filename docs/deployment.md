@@ -87,6 +87,7 @@ docker compose exec -T db psql -U postgres -d darkbot < migrations/2026-12-22_bg
 docker compose exec -T db psql -U postgres -d darkbot < migrations/2026-12-22_bgg_rating_expansion.sql
 docker compose exec -T db psql -U postgres -d darkbot < migrations/2026-12-22_bgg_games.sql
 docker compose exec -T db psql -U postgres -d darkbot < migrations/2026-12-23_bgg_guild_import.sql
+docker compose exec -T db psql -U postgres -d darkbot < migrations/2026-12-25_event_reminders.sql
 
 # Code-only changes: ./bot is bind-mounted, so a restart picks them up
 docker compose restart python-app

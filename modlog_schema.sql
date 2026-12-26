@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS guild_config (
     goodbye_message TEXT,
     auto_role_id BIGINT,
     prefix VARCHAR(10) DEFAULT '!',
+    events_channel_id BIGINT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );

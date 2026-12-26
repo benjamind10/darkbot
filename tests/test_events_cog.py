@@ -1,10 +1,10 @@
+import logging
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-import logging
 import discord
 import pytest
 
@@ -16,7 +16,12 @@ from bot.cogs.Events import Events
 
 
 def make_event(name="Raid Night"):
-    return SimpleNamespace(name=name, guild=SimpleNamespace(name="Guild", id=123))
+    return SimpleNamespace(
+        id=456,
+        name=name,
+        status=discord.EventStatus.scheduled,
+        guild=SimpleNamespace(name="Guild", id=123),
+    )
 
 
 def make_interaction(is_done=False):
@@ -62,7 +67,7 @@ async def test_event_details_defers_for_slash_context(bot):
         name="Raid Night",
         description="Bring snacks",
         status=discord.EventStatus.scheduled,
-        start_time=datetime.now(timezone.utc) + timedelta(hours=1),
+        start_time=datetime.now(UTC) + timedelta(hours=1),
         end_time=None,
         location=None,
         channel=None,

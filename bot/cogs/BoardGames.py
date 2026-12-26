@@ -23,10 +23,10 @@ from utils.bgg_guild import (
 )
 from utils.bgg_search import find_bgg_games
 from utils.discord_context import defer_if_interaction, send_for_context
+from utils.event_picks import fitting_games, interested_members
 from utils.game_facts import refresh_game_facts, stored_game_facts
 from utils.library import (
     PickFilters,
-    find_event_games,
     find_owners,
     find_playable,
     find_similar,
@@ -874,23 +874,6 @@ class BoardGames(commands.Cog):
             ctx, lines, title, self.bot.embed_color, view=view, **self.LIBRARY_PAGE
         )
 
-    @staticmethod
-    async def _interested_users(event) -> list:
-        """Every interested user, once each.
-
-        discord.py's own paging assumes newest-first pages, but Discord sends the
-        lowest ids first, so past 100 users it repeats people and misses others.
-        """
-        users = {}
-        after = 0
-        while True:
-            page = [u async for u in event.users(limit=100, after=discord.Object(id=after))]
-            users.update((u.id, u) for u in page)
-            last = max((u.id for u in page), default=0)
-            if len(page) < 100 or last <= after:
-                return list(users.values())
-            after = last
-
     @commands.hybrid_command(
         name="eventgames",
         help="List community games for an event's interested members. Example: !eventgames 12345",
@@ -934,7 +917,7 @@ class BoardGames(commands.Cog):
             return
 
         try:
-            members = [user for user in await self._interested_users(event) if not user.bot]
+            members = await interested_members(event)
         except Exception as e:
             self.bot.logger.exception(f"Error fetching interested users for {event_id}: {e}")
             await send_for_context(ctx, "Failed to fetch the event's interested users.")
@@ -946,15 +929,7 @@ class BoardGames(commands.Cog):
 
         head_count = len(members)
         try:
-            linked = await linked_members(self.bot.db_pool, [m.id for m in members])
-            games = []
-            if linked:
-                games = await find_event_games(
-                    self.bot.db_pool,
-                    [row["id"] for row in linked.values()],
-                    head_count,
-                    filters=filters,
-                )
+            linked, games = await fitting_games(self.bot.db_pool, members, filters=filters)
         except Exception as e:
             self.bot.logger.exception(f"Error finding games for event {event_id}: {e}")
             await send_for_context(ctx, self.LIBRARY_ERROR_MESSAGE)
